@@ -59,11 +59,17 @@ void add_timings(GwTimings& dst, const GwTimings& src);
 
 struct GwResult {
     MatrixReal sigma_x;
+    // Orbital by external imaginary-frequency index. Rows for unrequested
+    // orbitals remain zero and are not passed to the QP solver.
     MatrixComplex sigma_c_im_points;
+    // Both unrequested orbitals and failed QP iterations have NaN energies.
+    // The corresponding residual distinguishes those two cases.
     std::vector<double> qp_energy;
     std::vector<double> omegas;
     std::vector<double> weights;
     GwTimings timings;
+    // Hartree. NaN for unrequested orbitals and infinity for non-finite iterations.
+    std::vector<double> qp_residual;
 };
 
 GwResult run_g0w0(const GwInput& input, const GwSettings& settings);

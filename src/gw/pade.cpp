@@ -21,6 +21,8 @@ std::pair<std::vector<Complex>, std::vector<Complex>> get_pade_coefficients_cont
     if (n == 0) {
         throw std::runtime_error("Pade: no input points");
     }
+    // Each continued-fraction coefficient needs a sample. A single sample
+    // gives a constant continuation, including for one-point test runs.
     const std::size_t npar_actual = std::min(npar, n);
     if (npar_actual == 1) {
         return {{y.front()}, {x.front()}};
@@ -50,6 +52,8 @@ std::pair<std::vector<Complex>, std::vector<Complex>> get_pade_coefficients_cont
         g(i, 0) = sampled_y[i];
     }
 
+    // Thiele reciprocal differences. Column j uses only column j-1,
+    // and g(j,j) becomes the j-th continued-fraction coefficient.
     for (std::size_t i_par = 1; i_par < npar_actual; ++i_par) {
         for (std::size_t i_dat = i_par; i_dat < npar_actual; ++i_dat) {
             const Complex numerator = g(i_par - 1, i_par - 1) - g(i_dat, i_par - 1);
@@ -85,6 +89,8 @@ Complex evaluate_pade_continued_fraction(
     }
 
     const Complex z_target{z_target_real, 0.0};
+    // Evaluate the nested denominators from the innermost term outward.
+    // The small-denominator floor regularizes the arithmetic near a pole.
     Complex val{1.0, 0.0};
     for (std::size_t k_rev = npar - 1; k_rev > 0; --k_rev) {
         const std::size_t k = k_rev - 1;

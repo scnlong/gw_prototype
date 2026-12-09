@@ -77,15 +77,17 @@ public:
     }
 
     void allocate(std::size_t count) {
-        if (count == count_ && ptr_ != nullptr) {
+        // Preserve capacity across a short final panel. Later calls often
+        // need the full-width scratch buffers again.
+        if (count <= count_) {
             return;
         }
+        cuDoubleComplex* next = nullptr;
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&next), checked_product({count, sizeof(cuDoubleComplex)})),
+                   "cudaMalloc(complex)");
         reset();
+        ptr_ = next;
         count_ = count;
-        if (count_ > 0) {
-            check_cuda(cudaMalloc(reinterpret_cast<void**>(&ptr_), count_ * sizeof(cuDoubleComplex)),
-                       "cudaMalloc(complex)");
-        }
     }
 
     void reset() noexcept {
@@ -210,13 +212,13 @@ __global__ void build_left_dielectric_kernel(const cuDoubleComplex* __restrict__
                                                 const cuDoubleComplex* __restrict__ pi0,
                                                 cuDoubleComplex* __restrict__ epsilon_left,
                                                 int n) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = n * n;
+    const auto idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto total = static_cast<std::size_t>(n) * n;
     if (idx >= total) {
         return;
     }
-    const int row = idx % n;
-    const int col = idx / n;
+    const auto row = idx % n;
+    const auto col = idx / n;
     const cuDoubleComplex v = v_ph[idx];
     const cuDoubleComplex p = pi0[row];
     cuDoubleComplex value = make_cuDoubleComplex(-(cuCreal(p) * cuCreal(v) - cuCimag(p) * cuCimag(v)),
@@ -230,12 +232,12 @@ __global__ void build_left_dielectric_kernel(const cuDoubleComplex* __restrict__
 __global__ void scale_columns_by_pi0_kernel(cuDoubleComplex* __restrict__ a,
                                             const cuDoubleComplex* __restrict__ pi0,
                                             int n) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = n * n;
+    const auto idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto total = static_cast<std::size_t>(n) * n;
     if (idx >= total) {
         return;
     }
-    const int col = idx / n;
+    const auto col = idx / n;
     const cuDoubleComplex value = a[idx];
     const cuDoubleComplex p = pi0[col];
     a[idx] = make_cuDoubleComplex(cuCreal(value) * cuCreal(p) - cuCimag(value) * cuCimag(p),
@@ -247,12 +249,14 @@ __global__ void quadratic_forms_kernel(const cuDoubleComplex* __restrict__ x,
                                        cuDoubleComplex* __restrict__ out,
                                        int n,
                                        int nvec) {
+    // One block per panel column. Threads accumulate strided row subsets
+    // and combine them in shared memory before returning one scalar.
     extern __shared__ cuDoubleComplex shared[];
     const int col = blockIdx.x;
     const int tid = threadIdx.x;
     cuDoubleComplex sum = make_cuDoubleComplex(0.0, 0.0);
-    for (int row = tid; row < n; row += blockDim.x) {
-        const int idx = row + col * n;
+    for (std::size_t row = tid; row < static_cast<std::size_t>(n); row += blockDim.x) {
+        const auto idx = row + static_cast<std::size_t>(col) * n;
         const double xr = cuCreal(x[idx]);
         const cuDoubleComplex yy = y[idx];
         sum = cuCadd(sum, make_cuDoubleComplex(xr * cuCreal(yy), xr * cuCimag(yy)));
@@ -293,6 +297,7 @@ struct DeviceScreeningWorkspace::Impl {
         if (n_ == 0) {
             throw std::runtime_error("DeviceScreeningWorkspace: empty V_ph is not supported");
         }
+        check_cuda(cudaGetDevice(&device_id), "cudaGetDevice(screening)");
 
         const std::size_t n2 = static_cast<std::size_t>(n_) * static_cast<std::size_t>(n_);
         d_v_ph.allocate(n2);
@@ -335,9 +340,13 @@ struct DeviceScreeningWorkspace::Impl {
     }
 
     void compute_w_c(const std::vector<Complex>& pi0_diag) {
+        require_current_device();
         if (pi0_diag.size() != static_cast<std::size_t>(n_)) {
             throw std::runtime_error("DeviceScreeningWorkspace::compute_w_c: inconsistent pi0 dimension");
         }
+        // A failed solve must not leave the previous frequency's W_c
+        // marked as valid after the device buffers have been overwritten.
+        ready = false;
         std::vector<cuDoubleComplex> h_pi0(pi0_diag.size());
         for (std::size_t i = 0; i < pi0_diag.size(); ++i) {
             h_pi0[i] = to_cu(pi0_diag[i]);
@@ -347,7 +356,8 @@ struct DeviceScreeningWorkspace::Impl {
                    "cudaMemcpy(pi0 H2D)");
 
         const int threads = 256;
-        const int blocks = (n_ * n_ + threads - 1) / threads;
+        const auto elements = static_cast<std::size_t>(n_) * n_;
+        const int blocks = checked_int(1 + (elements - 1) / threads, "dielectric kernel grid size");
         // Build the left dielectric matrix
         //
         //     epsilon_left = I - diag(Pi0) V_ph
@@ -371,11 +381,23 @@ struct DeviceScreeningWorkspace::Impl {
 
         scale_columns_by_pi0_kernel<<<blocks, threads>>>(d_w_c.get(), d_pi0.get(), n_);
         check_cuda(cudaGetLastError(), "scale_columns_by_pi0_kernel");
+        ready = true;
+    }
+
+    void require_current_device() const {
+        int current = -1;
+        check_cuda(cudaGetDevice(&current), "cudaGetDevice(screening)");
+        if (current != device_id) {
+            throw std::runtime_error("Screening workspace is allocated on a different CUDA device");
+        }
     }
 
     std::vector<Complex> quadratic_forms_from_device_panel(const cuDoubleComplex* d_x, int nvec) {
         if (nvec == 0) {
             return {};
+        }
+        if (!ready) {
+            throw std::logic_error("Compute W_c before contracting a CUDA panel");
         }
         last_panel_width_ = static_cast<std::size_t>(nvec);
         const std::size_t panel_count = static_cast<std::size_t>(n_) * static_cast<std::size_t>(nvec);
@@ -417,6 +439,7 @@ struct DeviceScreeningWorkspace::Impl {
     }
 
     std::vector<Complex> quadratic_forms_panel(const MatrixReal& x_panel) {
+        require_current_device();
         if (x_panel.rows() != static_cast<std::size_t>(n_)) {
             throw std::runtime_error("DeviceScreeningWorkspace::quadratic_forms_panel: inconsistent panel row count");
         }
@@ -436,6 +459,7 @@ struct DeviceScreeningWorkspace::Impl {
     }
 
     std::vector<Complex> quadratic_forms_panel(const DeviceComplexPanelView& x_panel) {
+        require_current_device();
         if (x_panel.rows() != static_cast<std::size_t>(n_)) {
             throw std::runtime_error("DeviceScreeningWorkspace::quadratic_forms_panel(device): inconsistent panel row count");
         }
@@ -443,6 +467,9 @@ struct DeviceScreeningWorkspace::Impl {
         const auto* d_x = static_cast<const cuDoubleComplex*>(x_panel.device_data());
         if (nvec > 0 && d_x == nullptr) {
             throw std::runtime_error("DeviceScreeningWorkspace::quadratic_forms_panel(device): null device panel");
+        }
+        if (nvec > 0 && x_panel.device_id() != device_id) {
+            throw std::invalid_argument("Panel and screening workspace use different CUDA devices");
         }
         return quadratic_forms_from_device_panel(d_x, nvec);
     }
@@ -454,6 +481,8 @@ struct DeviceScreeningWorkspace::Impl {
     }
 
     int n_{0};
+    int device_id{-1};
+    bool ready{false};
     CublasHandle blas;
     CusolverHandle solver;
     DeviceComplexBuffer d_v_ph;
@@ -493,21 +522,28 @@ matrix::DataOwnership DeviceScreeningWorkspace::ownership() const noexcept {
     matrix::DataOwnership ownership{};
     ownership.memory_space = matrix::MemorySpace::Device;
     ownership.distribution = matrix::Distribution::DeviceResident;
-    int device = -1;
-    cudaGetDevice(&device);
-    ownership.device_id = device;
+    ownership.device_id = impl_ ? impl_->device_id : -1;
     return ownership;
 }
 
 void DeviceScreeningWorkspace::compute_w_c(const std::vector<Complex>& pi0_diag) {
+    if (!impl_) {
+        throw std::logic_error("Screening workspace has been moved");
+    }
     impl_->compute_w_c(pi0_diag);
 }
 
 std::vector<Complex> DeviceScreeningWorkspace::quadratic_forms_panel(const MatrixReal& x_panel) {
+    if (!impl_) {
+        throw std::logic_error("Screening workspace has been moved");
+    }
     return impl_->quadratic_forms_panel(x_panel);
 }
 
 std::vector<Complex> DeviceScreeningWorkspace::quadratic_forms_panel(const DeviceComplexPanelView& x_panel) {
+    if (!impl_) {
+        throw std::logic_error("Screening workspace has been moved");
+    }
     return impl_->quadratic_forms_panel(x_panel);
 }
 

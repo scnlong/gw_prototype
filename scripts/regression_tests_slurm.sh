@@ -26,6 +26,9 @@ export COSMA_ROOT="/e/home/jusers/liu21/jupiter/software/COSMA/install"
 rm -rf build
 
 cmake -B build -C cmake_install.cmake \
+  -DGW_ENABLE_CUDA=ON \
+  -DGW_ENABLE_COSMA=ON \
+  -DGW_COSMA_GPU_CAPABLE=ON \
   -DGW_TEST_MPI_LAUNCHER=srun \
   -DGW_TEST_MPI_RANKS=4 \
   -DGW_TEST_MPI_NUMPROC_FLAG=-n
@@ -69,16 +72,16 @@ echo " " | tee -a ../slurm.log
 echo "== CUDA serial ==" | tee -a ../slurm.log
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
-ctest -L "cuda" -LE "mpi" -j1 --output-on-failure | tee -a ../slurm.log
+ctest -L "cuda" -LE "mpi" -j1 --no-tests=error --output-on-failure | tee -a ../slurm.log
 
 echo " " | tee -a ../slurm.log
 echo "== CUDA MPI ==" | tee -a ../slurm.log
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
-ctest -L "cuda" -L "mpi" -LE "cosma" -j1 --output-on-failure | tee -a ../slurm.log
+ctest -L "cuda" -L "mpi" -LE "cosma" -j1 --no-tests=error --output-on-failure | tee -a ../slurm.log
 
 echo " " | tee -a ../slurm.log
-echo "== CUDA COSMA ==" | tee -a ../slurm.log
+echo "== COSMA numerical regression (GPU-capable provider) ==" | tee -a ../slurm.log
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
-ctest -L "cuda" -L "mpi" -L "cosma" -j1 --output-on-failure | tee -a ../slurm.log
+ctest -L "cuda" -L "mpi" -L "cosma" -j1 --no-tests=error --output-on-failure | tee -a ../slurm.log

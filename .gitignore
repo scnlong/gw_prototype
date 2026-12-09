@@ -1,5 +1,6 @@
 # build directories
 build/
+build-regression/
 
 # object / binary files
 *.o
@@ -25,6 +26,9 @@ tags
 *.log
 *.tmp
 *.odt
+*.out
+*.toc
+*.aux
 
 # agents
 ai/
@@ -32,3 +36,6 @@ CLAUDE.md
 AGENTS.md
 .claude
 .codex
+
+# tests
+tests

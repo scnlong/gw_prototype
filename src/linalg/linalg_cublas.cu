@@ -206,16 +206,19 @@ std::string_view CublasBackend::name() const noexcept {
 }
 
 BackendCapabilities CublasBackend::capabilities() const noexcept {
-    return BackendCapabilities{.family = BackendFamily::Device,
-                               .thread_safe = false,
-                               .uses_internal_threads = false,
-                               .distributed_mpi = false,
-                               .uses_device_memory = true};
+    BackendCapabilities capabilities;
+    capabilities.family = BackendFamily::Device;
+    capabilities.thread_safe = false;
+    capabilities.uses_device_memory = true;
+    return capabilities;
 }
 
 MatrixComplex CublasBackend::inverse(MatrixComplex a) const {
     if (a.rows() != a.cols()) {
         throw std::runtime_error("CublasBackend::inverse: matrix must be square");
+    }
+    if (a.rows() == 0) {
+        return a;
     }
 
     const int n = checked_int(a.rows(), "matrix dimension");
@@ -275,6 +278,9 @@ MatrixComplex CublasBackend::gemm(const MatrixComplex& a,
     if (k_a != k_b) {
         throw std::runtime_error("CublasBackend::gemm: incompatible matrix shapes");
     }
+    if (m_size == 0 || n_size == 0 || k_a == 0) {
+        return MatrixComplex(m_size, n_size);
+    }
 
     const int m = checked_int(m_size, "m");
     const int n = checked_int(n_size, "n");
@@ -324,6 +330,9 @@ std::vector<Complex> CublasBackend::gemv(const MatrixComplex& a,
     const std::size_t n_size = effective_cols(a, trans_a);
     if (x.size() != n_size) {
         throw std::runtime_error("CublasBackend::gemv: incompatible matrix/vector shapes");
+    }
+    if (m_size == 0 || n_size == 0) {
+        return std::vector<Complex>(m_size);
     }
 
     const int m = checked_int(m_size, "m");

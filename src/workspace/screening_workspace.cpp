@@ -7,7 +7,7 @@
 namespace gw::workspace {
 
 void set_host_screening_openmp_kernel_loops(bool enabled) noexcept {
-    runtime::set_openmp_kernel_loops_enabled(enabled);
+    runtime::set_openmp_kernel_loops_enabled(runtime::KernelComponent::HostScreening, enabled);
 }
 
 HostScreeningWorkspace::HostScreeningWorkspace(MatrixReal v_ph,
@@ -30,7 +30,7 @@ MatrixComplex HostScreeningWorkspace::compute_w_c(const std::vector<Complex>& pi
     //
     //     W_c = ((I - V D)^(-1) - I)^T V^(-1)
     //
-    // is algebraically equivalent, for nonsingular V, to
+    // is algebraically equivalent, for symmetric nonsingular V, to
     //
     //     W_c = (I - D V)^(-1) D,
     //
@@ -38,7 +38,7 @@ MatrixComplex HostScreeningWorkspace::compute_w_c(const std::vector<Complex>& pi
     // never magnifies numerical noise through V_ph^(-1).
     MatrixComplex epsilon_left(n, n, Complex{0.0, 0.0});
 #if defined(GW_ENABLE_OPENMP_KERNEL_LOOPS)
-#pragma omp parallel for collapse(2) schedule(static) if(runtime::openmp_kernel_loops_enabled())
+#pragma omp parallel for collapse(2) schedule(static) if(runtime::openmp_kernel_loops_enabled(runtime::KernelComponent::HostScreening))
 #endif
     for (std::size_t i = 0; i < n; ++i) {
         for (std::size_t k = 0; k < n; ++k) {
@@ -46,7 +46,7 @@ MatrixComplex HostScreeningWorkspace::compute_w_c(const std::vector<Complex>& pi
         }
     }
 #if defined(GW_ENABLE_OPENMP_KERNEL_LOOPS)
-#pragma omp parallel for schedule(static) if(runtime::openmp_kernel_loops_enabled())
+#pragma omp parallel for schedule(static) if(runtime::openmp_kernel_loops_enabled(runtime::KernelComponent::HostScreening))
 #endif
     for (std::size_t i = 0; i < n; ++i) {
         epsilon_left(i, i) += Complex{1.0, 0.0};
@@ -54,7 +54,7 @@ MatrixComplex HostScreeningWorkspace::compute_w_c(const std::vector<Complex>& pi
 
     MatrixComplex w_c = backend_.inverse(epsilon_left);
 #if defined(GW_ENABLE_OPENMP_KERNEL_LOOPS)
-#pragma omp parallel for collapse(2) schedule(static) if(runtime::openmp_kernel_loops_enabled())
+#pragma omp parallel for collapse(2) schedule(static) if(runtime::openmp_kernel_loops_enabled(runtime::KernelComponent::HostScreening))
 #endif
     for (std::size_t i = 0; i < n; ++i) {
         for (std::size_t k = 0; k < n; ++k) {
@@ -76,7 +76,7 @@ std::vector<Complex> HostScreeningWorkspace::quadratic_forms_panel(const MatrixC
     const std::size_t nvec = x_panel.cols();
     MatrixComplex x_complex(n, nvec, Complex{0.0, 0.0});
 #if defined(GW_ENABLE_OPENMP_KERNEL_LOOPS)
-#pragma omp parallel for collapse(2) schedule(static) if(runtime::openmp_kernel_loops_enabled())
+#pragma omp parallel for collapse(2) schedule(static) if(runtime::openmp_kernel_loops_enabled(runtime::KernelComponent::HostScreening))
 #endif
     for (std::size_t i = 0; i < n; ++i) {
         for (std::size_t j = 0; j < nvec; ++j) {
@@ -84,12 +84,14 @@ std::vector<Complex> HostScreeningWorkspace::quadratic_forms_panel(const MatrixC
         }
     }
 
+    // GEMM applies W_c to the entire panel. Computing only the diagonal
+    // contractions afterwards avoids forming the width-by-width X^T Y.
     const MatrixComplex y = backend_.gemm(w_c, x_complex,
                                           linalg::MatrixTranspose::NoTranspose,
                                           linalg::MatrixTranspose::NoTranspose);
     std::vector<Complex> values(nvec, Complex{0.0, 0.0});
 #if defined(GW_ENABLE_OPENMP_KERNEL_LOOPS)
-#pragma omp parallel for schedule(static) if(runtime::openmp_kernel_loops_enabled())
+#pragma omp parallel for schedule(static) if(runtime::openmp_kernel_loops_enabled(runtime::KernelComponent::HostScreening))
 #endif
     for (std::size_t j = 0; j < nvec; ++j) {
         Complex sum{0.0, 0.0};

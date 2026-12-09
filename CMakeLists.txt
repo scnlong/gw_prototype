@@ -15,6 +15,7 @@ option(GW_ENABLE_BLAS_LAPACK "Build/link a BLAS/LAPACK dense CPU backend" ON)
 option(GW_ENABLE_SCALAPACK "Build/link a ScaLAPACK replicated-wrapper backend" ON)
 option(GW_ENABLE_COSMA "Enable explicit COSMA prefixed pxgemm backend, using cosma_pzgemm_ for distributed GEMM" OFF)
 option(GW_ENABLE_CUDA "Build/link a CUDA cuBLAS/cuSolver backend" OFF)
+option(GW_COSMA_GPU_CAPABLE "The linked COSMA provider was built with GPU support" OFF)
 
 option(GW_ENABLE_TESTS "Enable CTest-based regression tests" ON)
 option(GW_ENABLE_PYSCF_TESTS "Enable PySCF-based regression tests" OFF)
@@ -104,6 +105,13 @@ endif()
 
 add_library(gw_linalg_backends INTERFACE)
 
+if(GW_ENABLE_CUDA)
+    enable_language(CUDA)
+endif()
+if(GW_ENABLE_CUDA OR (GW_ENABLE_COSMA AND GW_COSMA_GPU_CAPABLE))
+    find_package(CUDAToolkit REQUIRED)
+endif()
+
 if(GW_ENABLE_BLAS_LAPACK)
     find_package(BLAS REQUIRED)
     find_package(LAPACK REQUIRED)
@@ -153,7 +161,6 @@ if(GW_ENABLE_SCALAPACK)
 
     set(GW_COSMA_PXGEMM_LIBRARIES "")
     set(GW_COSMA_GPU_SUPPORT_LIBRARIES "")
-    set(GW_COSMA_GPU_CAPABLE OFF)
 
     if(GW_ENABLE_COSMA)
         set(COSMA_ROOT "" CACHE PATH "COSMA installation prefix")
@@ -257,14 +264,12 @@ if(GW_ENABLE_SCALAPACK)
             )
         endif()
 
-        if(GW_ENABLE_CUDA)
+        if(GW_COSMA_GPU_CAPABLE)
             # COSMA can be compiled with GPU/NCCL support independently from
             # miniGW's own cuBLAS backend.  When CUDA is enabled for this build,
             # add the common CUDA-side COSMA dependencies explicitly so that a
             # GPU-capable COSMA archive is not accidentally reduced to a CPU-only
             # code path by unresolved or unpulled static-archive objects.
-            find_package(CUDAToolkit REQUIRED)
-
             find_library(NCCL_LIBRARY
                 NAMES nccl
                 HINTS
@@ -278,15 +283,7 @@ if(GW_ENABLE_SCALAPACK)
 
             if(NCCL_LIBRARY)
                 list(APPEND GW_COSMA_GPU_SUPPORT_LIBRARIES ${NCCL_LIBRARY})
-                set(GW_COSMA_GPU_CAPABLE ON)
-                message(STATUS "COSMA GPU support libraries enabled for CUDA/NCCL-capable runs.")
                 message(STATUS "  NCCL: ${NCCL_LIBRARY}")
-            else()
-                message(WARNING
-                    "GW_ENABLE_COSMA=ON and GW_ENABLE_CUDA=ON, but NCCL was not found. "
-                    "The COSMA CUDA-labelled regression test will still be registered, but "
-                    "COSMA may not be able to exercise its NCCL/GPU path. Set NCCL_ROOT or "
-                    "NCCL_LIBRARY if your COSMA build requires NCCL.")
             endif()
         endif()
 
@@ -369,9 +366,6 @@ if(GW_ENABLE_SCALAPACK)
 endif()
 
 if(GW_ENABLE_CUDA)
-    enable_language(CUDA)
-    find_package(CUDAToolkit REQUIRED)
-
     add_library(gw_linalg_cublas
         src/linalg/linalg_cublas.cu
         src/workspace/device_screening_workspace.cu
@@ -386,6 +380,8 @@ if(GW_ENABLE_CUDA)
         PUBLIC CUDA::cublas CUDA::cusolver CUDA::cudart
     )
 
+    # cxx_std_20 applies to C++ consumers. CUDA translation units use the
+    # separate CUDA_STANDARD property and share only C++17-compatible headers.
     target_compile_features(gw_linalg_cublas PUBLIC cxx_std_20)
 
     set_target_properties(gw_linalg_cublas

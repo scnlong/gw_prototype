@@ -46,16 +46,15 @@ std::pair<std::vector<double>, std::vector<double>> gauleg(double x1, double x2,
 } // namespace
 
 std::pair<std::vector<double>, std::vector<double>> generate_linear_grid(std::size_t num_freq_points, double max_freq) {
-    if (num_freq_points == 0 || max_freq <= 0.0) {
+    if (num_freq_points == 0 || !std::isfinite(max_freq) || max_freq <= 0.0) {
         throw std::runtime_error("generate_linear_grid: invalid arguments");
     }
     std::vector<double> values(num_freq_points, 0.0);
-    std::vector<double> weights(num_freq_points, 0.0);
     const double step = max_freq / static_cast<double>(num_freq_points);
-    for (std::size_t i = 1; i < num_freq_points; ++i) {
-        values[i] = step * static_cast<double>(i + 1); // Matches the Julia/Fortran convention in the prototype.
+    for (std::size_t i = 0; i < num_freq_points; ++i) {
+        values[i] = step * static_cast<double>(i + 1);
     }
-    std::fill(weights.begin(), weights.end(), values.size() > 1 ? values[1] - values[0] : step);
+    std::vector<double> weights(num_freq_points, step);
     return {values, weights};
 }
 
@@ -70,6 +69,8 @@ std::pair<std::vector<double>, std::vector<double>> generate_transformed_legendr
     for (std::size_t i = 0; i < num_freq_points; ++i) {
         const double y = points[i];
         const double wy = weights[i];
+        // Map (-1, 1) to (0, infinity) with scale 0.5 Ha. The Jacobian
+        // d(omega)/dy = 1 / (1 - y)^2 must multiply the Legendre weight.
         transformed_values[i] = 0.5 * (1.0 + y) / (1.0 - y);
         transformed_weights[i] = wy / ((1.0 - y) * (1.0 - y));
     }

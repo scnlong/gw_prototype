@@ -22,6 +22,7 @@ void descinit_(int* desc, const int* m, const int* n, const int* mb, const int* 
 
 void Cblacs_get(int context, int request, int* value);
 int Csys2blacs_handle(MPI_Comm communicator);
+void Cfree_blacs_system_handle(int handle);
 void Cblacs_gridinit(int* context, const char* order, int nprow, int npcol);
 void Cblacs_gridinfo(int context, int* nprow, int* npcol, int* myrow, int* mycol);
 void Cblacs_gridexit(int context);
@@ -51,6 +52,8 @@ void pzgetrs_(const char* trans, const int* n, const int* nrhs,
     return static_cast<int>(value);
 }
 
+// One axis of a source-zero block-cyclic grid. A rank sees only every
+// nprocs-th block, with entries contiguous inside each local block.
 [[nodiscard]] int owner_process(std::size_t global_index, int block, int nprocs) noexcept {
     return static_cast<int>((global_index / static_cast<std::size_t>(block)) % static_cast<std::size_t>(nprocs));
 }
@@ -107,7 +110,10 @@ BlacsGrid::BlacsGrid(int ranks_per_group) {
     }
     npcol_ = size_ / nprow_;
 
-    context_ = Csys2blacs_handle(communicator_);
+    // BLACS overwrites context_ with a grid context. Keep the system
+    // handle separately so both resources can be released at teardown.
+    system_handle_ = Csys2blacs_handle(communicator_);
+    context_ = system_handle_;
     Cblacs_gridinit(&context_, "Row-major", nprow_, npcol_);
     Cblacs_gridinfo(context_, &nprow_, &npcol_, &myrow_, &mycol_);
 }
@@ -115,6 +121,9 @@ BlacsGrid::BlacsGrid(int ranks_per_group) {
 BlacsGrid::~BlacsGrid() {
     if (context_ >= 0) {
         Cblacs_gridexit(context_);
+    }
+    if (system_handle_ >= 0) {
+        Cfree_blacs_system_handle(system_handle_);
     }
     if (owns_communicator_ && communicator_ != MPI_COMM_NULL) {
         MPI_Comm_free(&communicator_);
@@ -145,6 +154,8 @@ DistributedMatrixComplex::DistributedMatrixComplex(std::shared_ptr<const BlacsGr
     int npcol = grid_->npcol();
     local_rows_ = numroc_(&global_rows_int_, &block_rows_, &myrow, &zero, &nprow);
     local_cols_ = numroc_(&global_cols_int_, &block_cols_, &mycol, &zero, &npcol);
+    // Even ranks owning no rows or columns need a valid descriptor and
+    // backing storage. Local entries are indexed as row + col * lld.
     lld_ = std::max(1, local_rows_);
     local_.assign(static_cast<std::size_t>(lld_) * static_cast<std::size_t>(std::max(1, local_cols_)),
                   Complex{0.0, 0.0});
@@ -337,6 +348,8 @@ DistributedMatrixComplex distributed_inverse_by_solve(const DistributedMatrixCom
     if (a.global_rows() != a.global_cols()) {
         throw std::runtime_error("distributed_inverse_by_solve: matrix must be square");
     }
+    // Factorization overwrites its input. Solve against a distributed
+    // identity to obtain the inverse without gathering a global matrix.
     DistributedMatrixComplex lu = a;
     DistributedMatrixComplex x = distributed_identity(a.grid(), a.global_rows(), a.block_rows());
 
@@ -384,6 +397,8 @@ std::vector<Complex> distributed_column_dot_same_layout(const DistributedMatrixC
         throw std::runtime_error("distributed_column_dot_same_layout: incompatible block sizes");
     }
 
+    // Matching layouts put each pair X(i,j), Y(i,j) on the same rank.
+    // Communicate one partial sum per column instead of either panel.
     std::vector<Complex> local_values(x.global_cols(), Complex{0.0, 0.0});
     y.for_each_owned_global([&](std::size_t row, std::size_t col, const Complex& y_value) {
         local_values[col] += x.owned_global_at(row, col) * y_value;

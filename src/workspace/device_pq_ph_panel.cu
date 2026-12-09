@@ -53,15 +53,25 @@ public:
         return *this;
     }
 
-    void allocate(std::size_t count) {
+    cudaError_t try_allocate(std::size_t count) {
         if (count == count_ && ptr_ != nullptr) {
-            return;
+            return cudaSuccess;
+        }
+        T* next = nullptr;
+        if (count > 0) {
+            const auto status = cudaMalloc(reinterpret_cast<void**>(&next), checked_product({count, sizeof(T)}));
+            if (status != cudaSuccess) {
+                return status;
+            }
         }
         reset();
+        ptr_ = next;
         count_ = count;
-        if (count_ > 0) {
-            check_cuda(cudaMalloc(reinterpret_cast<void**>(&ptr_), count_ * sizeof(T)), "cudaMalloc(DeviceBuffer)");
-        }
+        return cudaSuccess;
+    }
+
+    void allocate(std::size_t count) {
+        check_cuda(try_allocate(count), "cudaMalloc(DeviceBuffer)");
     }
 
     void reset() noexcept {
@@ -115,7 +125,7 @@ public:
         reset();
         count_ = count;
         if (count_ > 0) {
-            check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&ptr_), count_ * sizeof(T), cudaHostAllocDefault),
+            check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&ptr_), checked_product({count_, sizeof(T)}), cudaHostAllocDefault),
                        "cudaHostAlloc(PinnedHostBuffer)");
         }
     }
@@ -147,22 +157,24 @@ __global__ void build_pq_panel_kernel(const double* __restrict__ eri,
                                       int p_index,
                                       int k_begin,
                                       int width) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = nph * width;
+    // The panel is column-major on the GPU and the source ERI is C-order.
+    // Widen the index before multiplying even though each extent fits int.
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(nph) * width;
     if (idx >= total) {
         return;
     }
 
-    const int ph = idx % nph;
-    const int kk = idx / nph;
+    const int ph = static_cast<int>(idx % nph);
+    const int kk = static_cast<int>(idx / nph);
     const int k_index = k_begin + kk;
     const int i_occ = occ[ph];
     const int a_mo = virt[ph];
 
-    const long long n = static_cast<long long>(nmo);
-    const long long eri_idx = (((static_cast<long long>(p_index) * n + k_index) * n + i_occ) * n + a_mo);
+    const auto n = static_cast<std::size_t>(nmo);
+    const auto eri_idx = (((static_cast<std::size_t>(p_index) * n + k_index) * n + i_occ) * n + a_mo);
     const double value = eri[eri_idx];
-    panel[static_cast<long long>(ph) + static_cast<long long>(kk) * nph] = make_cuDoubleComplex(value, 0.0);
+    panel[idx] = make_cuDoubleComplex(value, 0.0);
 }
 
 [[nodiscard]] DevicePqPhPanelStorageMode choose_mode(DevicePqPhPanelStorageMode requested,
@@ -184,7 +196,7 @@ __global__ void build_pq_panel_kernel(const double* __restrict__ eri,
     // holds several n_ph^2 complex matrices and cuSolver workspace.  Full ERI
     // residency is only selected when ERI is comparatively cheap.
     const std::size_t budget = static_cast<std::size_t>(0.25 * static_cast<double>(free_bytes));
-    return (eri_bytes + panel_bytes < budget)
+    return (panel_bytes < budget && eri_bytes < budget - panel_bytes)
                ? DevicePqPhPanelStorageMode::FullEriResident
                : DevicePqPhPanelStorageMode::StreamingPanel;
 }
@@ -208,7 +220,8 @@ struct DevicePqPhPanelView::Impl {
         : eri_host(&integrals.eri_tensor()),
           nmo(checked_int(integrals.nmo(), "nmo")),
           nph(checked_int(ph_basis.size(), "n_ph")),
-          max_panel_width(checked_int(std::max<std::size_t>(1, max_panel_width_in), "max panel width")) {
+          max_panel_width(checked_int(std::min(std::max<std::size_t>(1, max_panel_width_in), integrals.nmo()),
+                                      "max panel width")) {
         if (nmo <= 0 || nph <= 0) {
             throw std::runtime_error("DevicePqPhPanelView: empty ERI/ph basis is not supported");
         }
@@ -236,18 +249,27 @@ struct DevicePqPhPanelView::Impl {
         check_cuda(cudaMemcpy(d_virt.get(), h_virt.data(), h_virt.size() * sizeof(int), cudaMemcpyHostToDevice),
                    "cudaMemcpy(ph virt H2D)");
 
-        d_panel.allocate(static_cast<std::size_t>(nph) * static_cast<std::size_t>(max_panel_width));
+        check_cuda(cudaGetDevice(&device_id), "cudaGetDevice(pq panel)");
+        const auto count = checked_product({static_cast<std::size_t>(nph), static_cast<std::size_t>(max_panel_width)});
+        d_panel.allocate(count);
 
         const std::size_t eri_bytes = eri.data().size() * sizeof(double);
-        const std::size_t panel_bytes = static_cast<std::size_t>(nph) * static_cast<std::size_t>(max_panel_width) * sizeof(cuDoubleComplex);
+        const std::size_t panel_bytes = checked_product({count, sizeof(cuDoubleComplex)});
         mode = choose_mode(requested_mode, eri_bytes, panel_bytes);
 
         if (mode == DevicePqPhPanelStorageMode::FullEriResident) {
-            d_eri.allocate(eri.data().size());
-            check_cuda(cudaMemcpy(d_eri.get(), eri.data().data(), eri.data().size() * sizeof(double), cudaMemcpyHostToDevice),
-                       "cudaMemcpy(ERI H2D)");
-        } else {
-            h_panel.allocate(static_cast<std::size_t>(nph) * static_cast<std::size_t>(max_panel_width));
+            const auto status = d_eri.try_allocate(eri.data().size());
+            if (requested_mode == DevicePqPhPanelStorageMode::Auto && status == cudaErrorMemoryAllocation) {
+                cudaGetLastError();
+                mode = DevicePqPhPanelStorageMode::StreamingPanel;
+            } else {
+                check_cuda(status, "cudaMalloc(ERI)");
+                check_cuda(cudaMemcpy(d_eri.get(), eri.data().data(), eri_bytes, cudaMemcpyHostToDevice),
+                           "cudaMemcpy(ERI H2D)");
+            }
+        }
+        if (mode == DevicePqPhPanelStorageMode::StreamingPanel) {
+            h_panel.allocate(count);
         }
     }
 
@@ -255,12 +277,16 @@ struct DevicePqPhPanelView::Impl {
         if (width_in <= static_cast<std::size_t>(max_panel_width)) {
             return;
         }
-        max_panel_width = checked_int(width_in, "expanded max panel width");
-        const std::size_t count = static_cast<std::size_t>(nph) * static_cast<std::size_t>(max_panel_width);
-        d_panel.allocate(count);
+        // Keep the published capacity and old buffers valid until all
+        // temporary allocations succeed, so the caller can retry on failure.
+        const int new_width = checked_int(width_in, "expanded max panel width");
+        const auto count = checked_product({static_cast<std::size_t>(nph), width_in});
+        DeviceBuffer<cuDoubleComplex> new_panel(count);
         if (mode == DevicePqPhPanelStorageMode::StreamingPanel) {
-            h_panel.allocate(count);
+            h_panel = PinnedHostBuffer<cuDoubleComplex>(count);
         }
+        d_panel = std::move(new_panel);
+        max_panel_width = new_width;
     }
 
     void fill_panel_streaming(std::size_t p_index, std::size_t k_begin, std::size_t width) {
@@ -282,6 +308,11 @@ struct DevicePqPhPanelView::Impl {
     }
 
     DeviceComplexPanelView fill_panel(std::size_t p_index, std::size_t k_begin, std::size_t width_in) {
+        int current_device = -1;
+        check_cuda(cudaGetDevice(&current_device), "cudaGetDevice(pq panel)");
+        if (current_device != device_id) {
+            throw std::runtime_error("pq panel is allocated on a different CUDA device");
+        }
         if (p_index >= static_cast<std::size_t>(nmo)) {
             throw std::runtime_error("DevicePqPhPanelView::fill_panel: p index out of range");
         }
@@ -290,15 +321,15 @@ struct DevicePqPhPanelView::Impl {
         }
         if (width_in == 0) {
             last_panel_width = 0;
-            return DeviceComplexPanelView{d_panel.get(), static_cast<std::size_t>(nph), 0};
+            return DeviceComplexPanelView{d_panel.get(), static_cast<std::size_t>(nph), 0, device_id};
         }
         ensure_panel_capacity(width_in);
 
         if (mode == DevicePqPhPanelStorageMode::FullEriResident) {
             const int width = checked_int(width_in, "panel width");
             const int threads = 256;
-            const int total = nph * width;
-            const int blocks = (total + threads - 1) / threads;
+            const auto total = static_cast<std::size_t>(nph) * width_in;
+            const int blocks = checked_int(1 + (total - 1) / threads, "pq kernel grid size");
             build_pq_panel_kernel<<<blocks, threads>>>(d_eri.get(), d_occ.get(), d_virt.get(), d_panel.get(),
                                                        nmo, nph,
                                                        checked_int(p_index, "p index"),
@@ -310,7 +341,7 @@ struct DevicePqPhPanelView::Impl {
         }
 
         last_panel_width = width_in;
-        return DeviceComplexPanelView{d_panel.get(), static_cast<std::size_t>(nph), width_in};
+        return DeviceComplexPanelView{d_panel.get(), static_cast<std::size_t>(nph), width_in, device_id};
     }
 
     [[nodiscard]] std::size_t estimated_device_bytes() const noexcept {
@@ -327,6 +358,7 @@ struct DevicePqPhPanelView::Impl {
     int nmo{0};
     int nph{0};
     int max_panel_width{0};
+    int device_id{-1};
     std::size_t last_panel_width{0};
     DevicePqPhPanelStorageMode mode{DevicePqPhPanelStorageMode::StreamingPanel};
     DeviceBuffer<double> d_eri;

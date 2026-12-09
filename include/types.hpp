@@ -2,6 +2,8 @@
 
 #include <complex>
 #include <cstddef>
+#include <initializer_list>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -12,17 +14,37 @@ using Complex = std::complex<double>;
 constexpr double kHartreeToEv = 27.211386245988;
 constexpr double kPi = 3.141592653589793238462643383279502884;
 
+// An empty extent makes the whole array empty. Check for it first so a zero
+// extent after two large dimensions does not trigger a spurious overflow.
+[[nodiscard]] inline std::size_t checked_product(std::initializer_list<std::size_t> dimensions) {
+    for (const auto dimension : dimensions) {
+        if (dimension == 0) {
+            return 0;
+        }
+    }
+    std::size_t result = 1;
+    for (const auto dimension : dimensions) {
+        if (result > std::numeric_limits<std::size_t>::max() / dimension) {
+            throw std::length_error("Array dimensions exceed the supported size");
+        }
+        result *= dimension;
+    }
+    return result;
+}
+
+// Owns a contiguous row-major buffer. Kernel indexing trusts the shape in
+// release builds, so callers must not resize the vector exposed by data().
 template <typename T>
 class Matrix {
 public:
     Matrix() = default;
 
     Matrix(std::size_t rows, std::size_t cols, T value = {})
-        : rows_(rows), cols_(cols), data_(rows * cols, value) {}
+        : rows_(rows), cols_(cols), data_(checked_product({rows, cols}), value) {}
 
     Matrix(std::size_t rows, std::size_t cols, std::vector<T> data)
         : rows_(rows), cols_(cols), data_(std::move(data)) {
-        if (data_.size() != rows_ * cols_) {
+        if (data_.size() != checked_product({rows_, cols_})) {
             throw std::runtime_error("Matrix: data size does not match shape");
         }
     }
@@ -71,11 +93,11 @@ public:
     Tensor3() = default;
 
     Tensor3(std::size_t n0, std::size_t n1, std::size_t n2, T value = {})
-        : n0_(n0), n1_(n1), n2_(n2), data_(n0 * n1 * n2, value) {}
+        : n0_(n0), n1_(n1), n2_(n2), data_(checked_product({n0, n1, n2}), value) {}
 
     Tensor3(std::size_t n0, std::size_t n1, std::size_t n2, std::vector<T> data)
         : n0_(n0), n1_(n1), n2_(n2), data_(std::move(data)) {
-        if (data_.size() != n0_ * n1_ * n2_) {
+        if (data_.size() != checked_product({n0_, n1_, n2_})) {
             throw std::runtime_error("Tensor3: data size does not match shape");
         }
     }
@@ -132,11 +154,11 @@ public:
     Tensor4() = default;
 
     Tensor4(std::size_t n0, std::size_t n1, std::size_t n2, std::size_t n3, T value = {})
-        : n0_(n0), n1_(n1), n2_(n2), n3_(n3), data_(n0 * n1 * n2 * n3, value) {}
+        : n0_(n0), n1_(n1), n2_(n2), n3_(n3), data_(checked_product({n0, n1, n2, n3}), value) {}
 
     Tensor4(std::size_t n0, std::size_t n1, std::size_t n2, std::size_t n3, std::vector<T> data)
         : n0_(n0), n1_(n1), n2_(n2), n3_(n3), data_(std::move(data)) {
-        if (data_.size() != n0_ * n1_ * n2_ * n3_) {
+        if (data_.size() != checked_product({n0_, n1_, n2_, n3_})) {
             throw std::runtime_error("Tensor4: data size does not match shape");
         }
     }

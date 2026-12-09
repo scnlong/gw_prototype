@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gw/orbital_space.hpp"
+#include "types.hpp"
 
 #include <cstddef>
 #include <stdexcept>
@@ -20,7 +21,9 @@ public:
     ParticleHoleBasis() = default;
 
     explicit ParticleHoleBasis(const OrbitalSpace& orbitals) {
-        pairs_.reserve(orbitals.nocc() * orbitals.nvir());
+        // The occupied index is the slow axis. All workspaces and panel builders
+        // must agree on this order when using the same Pi0 diagonal.
+        pairs_.reserve(checked_product({orbitals.nocc(), orbitals.nvir()}));
         for (std::size_t i_occ = 0; i_occ < orbitals.nocc(); ++i_occ) {
             for (std::size_t a_vir = 0; a_vir < orbitals.nvir(); ++a_vir) {
                 const std::size_t a_mo = orbitals.virtual_to_mo(a_vir);

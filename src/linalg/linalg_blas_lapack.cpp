@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+// Link to the conventional Fortran symbols with C++ name mangling disabled.
+// The linked provider must match the int and complex argument ABI declared here.
 extern "C" {
 void zgemm_(const char* transa,
             const char* transb,
@@ -212,6 +214,7 @@ std::vector<Complex> BlasLapackBackend::gemv(const MatrixComplex& a,
         const char trans = 'N';
         zgemv_(&trans, &cols, &rows, &alpha, a.data().data(), &lda, x_complex.data(), &inc, &beta, y.data(), &inc);
         if (trans_a == MatrixTranspose::ConjugateTranspose) {
+            // x is real, so conj(A^T x) equals A^H x.
             std::transform(y.begin(), y.end(), y.begin(), [](Complex value) { return std::conj(value); });
         }
     }

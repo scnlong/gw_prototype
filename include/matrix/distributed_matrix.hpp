@@ -39,6 +39,7 @@ public:
 
 private:
     int context_{-1};
+    int system_handle_{-1};
     int nprow_{1};
     int npcol_{1};
     int myrow_{0};

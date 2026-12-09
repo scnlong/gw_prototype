@@ -15,6 +15,7 @@
 #include "linalg/linalg_cublas.hpp"
 #endif
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace gw {
@@ -67,8 +68,17 @@ std::shared_ptr<const linalg::Backend> make_local_linalg_backend(const Cli& cli)
 
 void validate_backend_for_execution(const linalg::Backend& backend, const ExecutionPolicy& execution) {
     const auto caps = backend.capabilities();
+    if (execution.mpi_size == 0 || execution.mpi_rank >= execution.mpi_size) {
+        throw std::invalid_argument("Invalid MPI rank or size in execution policy");
+    }
 
     if (execution.frequency_parallel_mode == FrequencyParallelMode::OpenMP) {
+#ifndef GW_ENABLE_OPENMP_FREQUENCY_PARALLEL
+        throw std::runtime_error("OpenMP frequency parallelism is disabled in this build.");
+#endif
+        if (execution.mpi_size != 1) {
+            throw std::runtime_error("OpenMP frequency parallelism requires a single MPI rank.");
+        }
         if (!caps.thread_safe) {
             throw std::runtime_error("OpenMP frequency parallelism requires a thread-safe local backend.");
         }
@@ -81,11 +91,25 @@ void validate_backend_for_execution(const linalg::Backend& backend, const Execut
         if (execution.mpi_size == 1) {
             throw std::runtime_error("Distributed linear algebra backend selected, but MPI size is 1.");
         }
-        if (execution.frequency_parallel_mode == FrequencyParallelMode::OpenMP) {
-            throw std::runtime_error("Distributed ScaLAPACK/COSMA screening does not support OpenMP frequency parallelism. Use --frequency-parallel serial or mpi.");
+        if (execution.frequency_parallel_mode == FrequencyParallelMode::Serial &&
+            (execution.scalapack_ranks_per_group != execution.mpi_size ||
+             execution.frequency_group_size != execution.mpi_size || execution.num_frequency_groups != 1 ||
+             execution.frequency_group_id != 0 || execution.frequency_group_rank != execution.mpi_rank)) {
+            throw std::runtime_error("Serial distributed screening requires one group containing all MPI ranks.");
         }
-        if (execution.frequency_parallel_mode == FrequencyParallelMode::MPI && execution.frequency_group_size == 0) {
-            throw std::runtime_error("Invalid ScaLAPACK communicator-group configuration.");
+        if (execution.frequency_parallel_mode == FrequencyParallelMode::MPI) {
+            const auto group_capacity = execution.scalapack_ranks_per_group;
+            if (group_capacity == 0 || group_capacity > execution.mpi_size) {
+                throw std::runtime_error("Invalid ScaLAPACK communicator-group capacity.");
+            }
+            const auto group_id = execution.mpi_rank / group_capacity;
+            const auto group_begin = group_id * group_capacity;
+            if (execution.frequency_group_id != group_id ||
+                execution.frequency_group_rank != execution.mpi_rank % group_capacity ||
+                execution.num_frequency_groups != 1 + (execution.mpi_size - 1) / group_capacity ||
+                execution.frequency_group_size != std::min(group_capacity, execution.mpi_size - group_begin)) {
+                throw std::runtime_error("Invalid ScaLAPACK communicator-group configuration.");
+            }
         }
         return;
     }

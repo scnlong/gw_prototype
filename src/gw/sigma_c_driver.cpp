@@ -1,6 +1,7 @@
 #include "gw/sigma_c_driver.hpp"
 
 #include "gw/sigma.hpp"
+#include "linalg/backend_factory.hpp"
 #include "mpi_context.hpp"
 #include "runtime/kernel_policy.hpp"
 #include "workspace/pq_ph_panel.hpp"
@@ -19,6 +20,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -35,19 +37,6 @@ double elapsed_seconds(Clock::time_point start, Clock::time_point end) {
 
 bool root_rank(const GwSettings& settings) noexcept {
     return settings.execution.mpi_rank == 0;
-}
-
-MatrixComplex to_complex(const MatrixReal& in) {
-    MatrixComplex out(in.rows(), in.cols(), Complex{0.0, 0.0});
-#if defined(GW_ENABLE_OPENMP_KERNEL_LOOPS)
-#pragma omp parallel for collapse(2) schedule(static) if(runtime::openmp_kernel_loops_enabled())
-#endif
-    for (std::size_t i = 0; i < in.rows(); ++i) {
-        for (std::size_t j = 0; j < in.cols(); ++j) {
-            out(i, j) = Complex{in(i, j), 0.0};
-        }
-    }
-    return out;
 }
 
 class FrequencyProgressReporter {
@@ -127,6 +116,8 @@ void compute_sigma_c_frequency(std::size_t f_n,
                                const GwSettings& settings,
                                MatrixComplex& sigma_c_im_points,
                                GwTimings& local_timings) {
+    // f_n selects the result column. The inner loop integrates over a
+    // separate frequency index, even though both use the same grid.
     const Complex omega_n_im = omega_im[f_n];
     std::vector<Complex> current_sigma(orbitals.nmo(), Complex{0.0, 0.0});
 
@@ -148,11 +139,14 @@ void compute_sigma_c_frequency(std::size_t f_n,
                 const std::size_t width = std::min(panel_size, orbitals.nmo() - k0);
                 MatrixReal pk_panel = pq_ph_view.make_panel(p_idx, k0, width);
 
+                // This returns one X[:,kk]^T W_c X[:,kk] per panel column.
                 const std::vector<Complex> w_minus_v_panel =
                     screening.quadratic_forms_panel(w_c_ph, pk_panel);
 
                 for (std::size_t kk = 0; kk < width; ++kk) {
                     const std::size_t k_idx = k0 + kk;
+                    // This is the symmetric combination of the two Green's
+                    // function denominators shifted by +/- omega_prime_im.
                     const Complex g0_denominator = omega_n_im + orbitals.fermi_energy() - orbitals.energy(k_idx);
                     const Complex g0_term = g0_denominator /
                         (g0_denominator * g0_denominator - omega_prime_im * omega_prime_im);
@@ -310,6 +304,8 @@ void compute_sigma_c_frequency_distributed(std::size_t f_n,
 
     const bool grouped_frequency_parallel =
         settings.execution.frequency_parallel_mode == FrequencyParallelMode::MPI;
+    // Every rank in a BLACS group sees the same panel contraction after
+    // the group reduction. Count that result once in the world reduction.
     const bool contributes_to_world_result =
         !grouped_frequency_parallel || settings.execution.frequency_group_rank == 0;
 
@@ -333,6 +329,8 @@ void compute_sigma_c_distributed_screening(const OrbitalSpace& orbitals,
                                            GwTimings& timings) {
     const bool grouped_frequency_parallel =
         settings.execution.frequency_parallel_mode == FrequencyParallelMode::MPI;
+    // Ranks in the same group must execute all BLACS calls in identical
+    // order, so the cyclic stride is over groups rather than world ranks.
     const std::size_t group_id = grouped_frequency_parallel ? settings.execution.frequency_group_id : 0U;
     const std::size_t num_groups = grouped_frequency_parallel ? settings.execution.num_frequency_groups : 1U;
     const bool group_root = settings.execution.frequency_group_rank == 0;
@@ -411,25 +409,32 @@ void compute_sigma_c_openmp_frequency(const OrbitalSpace& orbitals,
                                       MatrixComplex& sigma_c_im_points,
                                       GwTimings& timings) {
 #if defined(GW_ENABLE_OPENMP_FREQUENCY_PARALLEL)
+    // Each worker owns a distinct result column and its temporary matrices.
+    // Capture failures inside the OpenMP region and rethrow after the join.
+    std::exception_ptr failure;
 #pragma omp parallel
     {
         GwTimings local_timings{};
+        const runtime::ScopedKernelPolicy kernel_policy(settings.execution.openmp_kernel_loops);
 #pragma omp for schedule(dynamic, 1)
         for (std::size_t f_n = 0; f_n < settings.num_freq_points_total; ++f_n) {
-            compute_sigma_c_frequency(f_n,
-                                      orbitals,
-                                      ph_basis,
-                                      screening,
-                                      pq_ph_view,
-                                      omega_im,
-                                      weights,
-                                      states,
-                                      settings,
-                                      sigma_c_im_points,
-                                      local_timings);
+            try {
+                compute_sigma_c_frequency(f_n, orbitals, ph_basis, screening, pq_ph_view, omega_im,
+                                          weights, states, settings, sigma_c_im_points, local_timings);
+            } catch (...) {
+#pragma omp critical(gw_frequency_error)
+                {
+                    if (!failure) {
+                        failure = std::current_exception();
+                    }
+                }
+            }
         }
 #pragma omp critical
         add_timings(timings, local_timings);
+    }
+    if (failure) {
+        std::rethrow_exception(failure);
     }
 #else
     (void)orbitals;
@@ -458,7 +463,16 @@ void compute_sigma_c_with_backend(const OrbitalSpace& orbitals,
                                   const linalg::Backend& linalg_backend,
                                   MatrixComplex& sigma_c_im_points,
                                   GwTimings& timings) {
-    runtime::set_openmp_kernel_loops_enabled(settings.execution.openmp_kernel_loops);
+    const auto nmo = orbitals.nmo();
+    if (settings.num_freq_points_total == 0 || omega_im.size() != settings.num_freq_points_total ||
+        weights.size() != omega_im.size() || integrals.nmo() != nmo ||
+        sigma_c_im_points.rows() != nmo || sigma_c_im_points.cols() != omega_im.size() ||
+        std::any_of(states.begin(), states.end(), [nmo](auto state) { return state >= nmo; })) {
+        throw std::invalid_argument("Sigma_c driver: inconsistent input dimensions or state indices");
+    }
+    validate_mpi_execution(settings.execution);
+    validate_backend_for_execution(linalg_backend, settings.execution);
+    const runtime::ScopedKernelPolicy kernel_policy(settings.execution.openmp_kernel_loops);
 
     const auto caps = linalg_backend.capabilities();
     const workspace::PqPhPanelView pq_ph_view(integrals, ph_basis);
@@ -472,6 +486,15 @@ void compute_sigma_c_with_backend(const OrbitalSpace& orbitals,
     if (std::string_view{linalg_backend.name()}.find("cublas") != std::string_view::npos) {
         if (settings.execution.frequency_parallel_mode == FrequencyParallelMode::OpenMP) {
             throw std::runtime_error("Device-resident CUDA screening supports serial or MPI frequency parallelism, not OpenMP frequency parallelism.");
+        }
+        if (settings.execution.frequency_parallel_mode == FrequencyParallelMode::MPI &&
+            settings.execution.mpi_rank >= settings.num_freq_points_total) {
+            // Idle ranks still participate in the final world collective.
+            // They have no reason to reserve a GPU or allocate a workspace.
+            const auto reduce_start = Clock::now();
+            mpi_allreduce_sum_in_place(sigma_c_im_points.data());
+            timings.mpi_reduce_seconds += elapsed_seconds(reduce_start, Clock::now());
+            return;
         }
         GwSettings cuda_settings = settings;
         cuda_settings.execution.cuda_device_id = linalg::set_cuda_device_for_local_rank(
@@ -533,13 +556,18 @@ void compute_sigma_c_with_backend(const OrbitalSpace& orbitals,
                           << " ranks cooperate on each frequency.\n";
             }
         }
+        // Give every rank the same configured split width. Passing the
+        // shorter tail group's actual size would split that group again.
         auto distributed_start = Clock::now();
         if (caps.uses_cosma_pxgemm) {
 #ifdef GW_HAS_COSMA_BACKEND
             workspace::CosmaDistributedScreeningWorkspace screening(integrals,
                                                                     ph_basis,
                                                                     64,
-                                                                    settings.execution.frequency_group_size);
+                                                                    settings.execution.scalapack_ranks_per_group);
+            if (static_cast<std::size_t>(screening.grid()->size()) != settings.execution.frequency_group_size) {
+                throw std::runtime_error("COSMA grid size does not match the frequency group");
+            }
             timings.screening_setup_seconds = elapsed_seconds(distributed_start, Clock::now());
             compute_sigma_c_distributed_screening(orbitals, ph_basis, screening, pq_ph_view, omega_im, weights,
                                                   states, settings, sigma_c_im_points, timings);
@@ -551,7 +579,10 @@ void compute_sigma_c_with_backend(const OrbitalSpace& orbitals,
             workspace::DistributedScreeningWorkspace screening(integrals,
                                                                ph_basis,
                                                                64,
-                                                               settings.execution.frequency_group_size);
+                                                               settings.execution.scalapack_ranks_per_group);
+            if (static_cast<std::size_t>(screening.grid()->size()) != settings.execution.frequency_group_size) {
+                throw std::runtime_error("ScaLAPACK grid size does not match the frequency group");
+            }
             timings.screening_setup_seconds = elapsed_seconds(distributed_start, Clock::now());
             compute_sigma_c_distributed_screening(orbitals, ph_basis, screening, pq_ph_view, omega_im, weights,
                                                   states, settings, sigma_c_im_points, timings);
@@ -564,6 +595,9 @@ void compute_sigma_c_with_backend(const OrbitalSpace& orbitals,
         return;
     }
 #endif
+    if (caps.distributed_mpi || caps.uses_device_memory) {
+        throw std::runtime_error("No screening workspace available for the selected backend");
+    }
 
     auto local_start = Clock::now();
     MatrixReal v_ph = calculate_v_ph_matrix(integrals, ph_basis);

@@ -49,6 +49,21 @@ def read_complex_vector(path: Path) -> list[complex]:
     return values
 
 
+def read_pade_curve(path: Path) -> tuple[list[float], list[complex]]:
+    energies = []
+    values = []
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            energy, real, imag = map(float, line.split())
+            if not all(map(math.isfinite, (energy, real, imag))):
+                raise ValueError(f"Non-finite Padé output in {path}")
+            energies.append(energy)
+            values.append(complex(real, imag))
+    if not values:
+        raise ValueError(f"Empty Padé curve in {path}")
+    return energies, values
+
+
 def compare_complex_vectors(
     reference: list[complex],
     output: list[complex],
@@ -195,7 +210,7 @@ def main() -> int:
 
     parser.add_argument(
         "--comparison",
-        choices=["complex-vector", "energy-summary"],
+        choices=["complex-vector", "energy-summary", "pade-curve"],
         default="complex-vector",
         help="Comparison type.",
     )
@@ -266,6 +281,15 @@ def main() -> int:
                 atol=args.atol,
                 compare_mode=args.compare_mode,
             )
+        elif args.comparison == "pade-curve":
+            ref_grid, reference = read_pade_curve(args.reference_file)
+            out_grid, output = read_pade_curve(args.output_file)
+            if len(ref_grid) != len(out_grid) or any(
+                not math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-12)
+                for a, b in zip(ref_grid, out_grid)
+            ):
+                raise ValueError("Padé curves use different real-frequency grids")
+            ok = compare_complex_vectors(reference, output, args.rtol, args.atol, args.compare_mode)
         elif args.comparison == "energy-summary":
             if args.orbital is None:
                 raise ValueError("--orbital is required for --comparison energy-summary")

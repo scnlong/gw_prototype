@@ -4,9 +4,12 @@
 #include "gw/qp_solver.hpp"
 #include "gw/sigma.hpp"
 #include "gw/sigma_c_driver.hpp"
+#include "linalg/backend_factory.hpp"
+#include "mpi_context.hpp"
 #include "runtime/kernel_policy.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
@@ -43,10 +46,6 @@ void validate_input_shapes(const OrbitalSpace& orbitals, const MolecularIntegral
     if (integrals.nmo() != orbitals.nmo()) {
         throw std::runtime_error("Input shape mismatch: integrals.nmo() != orbitals.nmo()");
     }
-}
-
-void configure_runtime_kernel_loops(bool enabled) noexcept {
-    runtime::set_openmp_kernel_loops_enabled(enabled);
 }
 
 std::vector<Complex> make_imaginary_frequency_grid(const std::vector<double>& omegas) {
@@ -91,22 +90,6 @@ void print_execution_summary(const GwSettings& settings, const linalg::Backend& 
     }
 }
 
-void validate_frequency_execution(const GwSettings& settings, const linalg::Backend& linalg_backend) {
-    const auto caps = linalg_backend.capabilities();
-    if (settings.execution.frequency_parallel_mode != FrequencyParallelMode::OpenMP) {
-        return;
-    }
-    if (!caps.thread_safe) {
-        throw std::runtime_error("OpenMP frequency parallelism requires a thread-safe linear algebra backend.");
-    }
-    if (caps.distributed_mpi || caps.uses_device_memory) {
-        throw std::runtime_error("OpenMP frequency parallelism is restricted to local CPU backends. Use MPI frequency distribution or a backend-managed GPU task queue for distributed/device backends.");
-    }
-    if (caps.uses_internal_threads && root_rank(settings)) {
-        std::cout << "Warning: OpenMP frequency parallelism with a threaded BLAS/LAPACK backend can oversubscribe CPUs. Prefer OPENBLAS_NUM_THREADS=1.\n";
-    }
-}
-
 } // namespace
 
 void add_timings(GwTimings& dst, const GwTimings& src) {
@@ -124,15 +107,28 @@ void add_timings(GwTimings& dst, const GwTimings& src) {
 
 GwResult run_g0w0(const GwInput& input, const GwSettings& settings) {
     const auto run_start = Clock::now();
-    configure_runtime_kernel_loops(settings.execution.openmp_kernel_loops);
+    if (!std::isfinite(settings.eta) || settings.eta < 0.0 ||
+        settings.num_freq_points_total == 0 || settings.num_pade_params == 0 ||
+        settings.contraction_panel_size == 0) {
+        throw std::invalid_argument("Invalid GW frequency, Pade, panel, or broadening settings");
+    }
+    validate_mpi_execution(settings.execution);
+    const runtime::ScopedKernelPolicy kernel_policy(settings.execution.openmp_kernel_loops);
 
+    // These objects own their inputs for the duration of the calculation.
+    // In particular, constructing integrals from a const GwInput copies its ERI.
     OrbitalSpace orbitals(input.mo_energy, input.nocc, input.fermi_energy);
     MolecularIntegrals integrals(input.eri_mo, input.vxc_mo);
     validate_input_shapes(orbitals, integrals);
 
     const ParticleHoleBasis ph_basis(orbitals);
     const linalg::Backend& linalg_backend = settings.linalg_backend ? *settings.linalg_backend : linalg::reference_backend();
-    validate_frequency_execution(settings, linalg_backend);
+    validate_backend_for_execution(linalg_backend, settings.execution);
+    if (settings.execution.frequency_parallel_mode == FrequencyParallelMode::OpenMP &&
+        linalg_backend.capabilities().uses_internal_threads && root_rank(settings)) {
+        std::cout << "Warning: OpenMP frequency parallelism with threaded BLAS can oversubscribe CPUs. "
+                  << "Prefer OPENBLAS_NUM_THREADS=1.\n";
+    }
     print_execution_summary(settings, linalg_backend);
 
     auto [omegas, weights] = generate_transformed_legendre_grid(settings.num_freq_points_total);
@@ -153,6 +149,8 @@ GwResult run_g0w0(const GwInput& input, const GwSettings& settings) {
     const std::vector<Complex> omega_im = make_imaginary_frequency_grid(omegas);
     result.timings.build_mapping_seconds = elapsed_seconds(start, Clock::now());
 
+    // A rank starts with a zero contribution to every frequency. MPI paths
+    // fill their assigned columns before summing the full result buffer.
     result.sigma_c_im_points = MatrixComplex(orbitals.nmo(), settings.num_freq_points_total, Complex{0.0, 0.0});
     const auto states = selected_states(orbitals.nmo(), settings.selected_state_0based);
 
@@ -183,7 +181,8 @@ GwResult run_g0w0(const GwInput& input, const GwSettings& settings) {
                                          result.sigma_c_im_points,
                                          omega_im,
                                          states,
-                                         settings);
+                                         settings,
+                                         &result.qp_residual);
     result.timings.pade_seconds = elapsed_seconds(start, Clock::now());
     result.timings.total_wall_seconds = elapsed_seconds(run_start, Clock::now());
 

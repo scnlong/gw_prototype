@@ -205,6 +205,11 @@ See the complete command-line interface with:
 ./build/gw --help
 ```
 
+With `--all-states`, the self-energy files for orbital 1 keep their usual names.
+For orbitals 2 and above the filenames end in `_state_N.out`, where `N` is the
+one-based orbital index. Failed quasiparticle iterations are reported with
+their residual in Hartree and cause a nonzero exit status.
+
 ## Regression tests
 
 Regression tests are registered through CTest when `GW_ENABLE_TESTS=ON`.
@@ -226,6 +231,9 @@ For the standard local build-and-regression workflow, run from the repository ro
 ```bash
 bash scripts/regression_tests_local.sh
 ```
+
+The local script uses `build-regression` by default. Set
+`GW_REGRESSION_BUILD_DIR` to choose another build directory.
 
 The regression script builds the code, runs selected serial, BLAS/LAPACK, MPI, and ScaLAPACK H2O tests, and writes a log file:
 
@@ -372,6 +380,7 @@ cmake -S . -B build-cosma \
   -DGW_ENABLE_MPI=ON \
   -DGW_ENABLE_COSMA=ON \
   -DGW_ENABLE_CUDA=ON \
+  -DGW_COSMA_GPU_CAPABLE=ON \
   -DCOSMA_ROOT=/path/to/cosma
 
 cmake --build build-cosma -j
@@ -387,6 +396,10 @@ mpirun -np 8 ./build-cosma/gw \
 ```
 
 For larger runs, the backend is intended to operate across multiple nodes and multiple GPUs, subject to the MPI launcher, GPU visibility, and the COSMA installation used on the target machine. The exact rank-to-GPU mapping and performance characteristics should be validated on the target cluster rather than inferred from the CPU ScaLAPACK backend. COSMA optimizes the distributed GEMM execution inside the distributed screening context; miniGW still controls frequency grouping, matrix ownership, and the replicated ERI input.
+
+`GW_COSMA_GPU_CAPABLE` describes how the linked COSMA provider was built.
+The COSMA regression checks numerical agreement. Confirm GPU kernel execution
+separately with the provider's runtime diagnostics or a GPU profiler.
 
 ### CUDA cuBLAS/cuSolver backend
 

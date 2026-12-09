@@ -49,6 +49,9 @@ FrequencyParallelMode choose_frequency_parallel_mode(const Cli& cli, const MpiCo
 #ifndef GW_ENABLE_OPENMP_FREQUENCY_PARALLEL
         throw std::runtime_error("--frequency-parallel openmp requires -DGW_ENABLE_OPENMP_FREQUENCY_PARALLEL=ON");
 #else
+        if (mpi.enabled()) {
+            throw std::runtime_error("--frequency-parallel openmp requires a single MPI rank");
+        }
         return FrequencyParallelMode::OpenMP;
 #endif
     }
@@ -91,8 +94,8 @@ bool choose_openmp_kernel_loops(const Cli& cli, FrequencyParallelMode frequency_
 #endif
     }
 
-    // In auto mode, avoid multiplying MPI ranks by OpenMP kernel threads.
-    if (frequency_mode == FrequencyParallelMode::MPI) {
+    // Avoid nested kernel teams in either outer frequency-parallel mode.
+    if (frequency_mode != FrequencyParallelMode::Serial) {
         return false;
     }
 #ifdef GW_ENABLE_OPENMP_KERNEL_LOOPS
@@ -115,6 +118,8 @@ void configure_scalapack_frequency_groups(ExecutionPolicy& policy, const Cli& cl
     }
 
     if (policy.frequency_parallel_mode == FrequencyParallelMode::MPI) {
+        // MPI group colors use one common capacity. The last group may have
+        // fewer members, and its actual size is used for validation only.
         const std::size_t ranks_per_group = std::min(policy.scalapack_ranks_per_group, policy.mpi_size);
         policy.scalapack_ranks_per_group = ranks_per_group;
         policy.num_frequency_groups = (policy.mpi_size + ranks_per_group - 1U) / ranks_per_group;

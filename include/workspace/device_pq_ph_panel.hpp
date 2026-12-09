@@ -20,18 +20,20 @@ public:
 
     [[nodiscard]] std::size_t rows() const noexcept { return rows_; }
     [[nodiscard]] std::size_t cols() const noexcept { return cols_; }
+    [[nodiscard]] int device_id() const noexcept { return device_id_; }
     [[nodiscard]] const void* device_data() const noexcept { return data_; }
     [[nodiscard]] void* device_data() noexcept { return data_; }
 
 private:
     friend class DevicePqPhPanelView;
 
-    DeviceComplexPanelView(void* data, std::size_t rows, std::size_t cols) noexcept
-        : data_(data), rows_(rows), cols_(cols) {}
+    DeviceComplexPanelView(void* data, std::size_t rows, std::size_t cols, int device_id) noexcept
+        : data_(data), rows_(rows), cols_(cols), device_id_(device_id) {}
 
     void* data_{nullptr};
     std::size_t rows_{0};
     std::size_t cols_{0};
+    int device_id_{-1};
 };
 
 enum class DevicePqPhPanelStorageMode {

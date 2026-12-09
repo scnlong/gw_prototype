@@ -2,7 +2,8 @@
 
 #include <hdf5.h>
 
-#include <cstdint>
+#include <algorithm>
+#include <cmath>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -12,6 +13,8 @@
 namespace gw {
 namespace {
 
+// The closer travels with the handle because files, datasets, dataspaces,
+// attributes and datatypes have different HDF5 release functions.
 class H5Object {
 public:
     H5Object() = default;
@@ -89,73 +92,30 @@ private:
     return dims;
 }
 
-[[nodiscard]] std::vector<double> read_f64_dataset_raw(hid_t file, const std::string& name, int expected_rank) {
+[[nodiscard]] std::vector<double> read_f64_dataset(hid_t file, const std::string& name,
+                                                  std::size_t rank, std::size_t nmo = 0) {
     H5Object dataset(H5Dopen2(file, name.c_str(), H5P_DEFAULT), H5Dclose);
     if (dataset.get() < 0) {
         throw std::runtime_error("Could not open HDF5 dataset: " + name);
     }
     const std::vector<hsize_t> dims = dataset_shape(dataset.get(), name);
-    if (static_cast<int>(dims.size()) != expected_rank) {
-        throw std::runtime_error("HDF5 dataset " + name + " has rank " + std::to_string(dims.size())
-                                 + ", expected " + std::to_string(expected_rank));
+    if (dims.size() != rank || (rank > 1 && !std::all_of(dims.begin(), dims.end(),
+        [&](hsize_t dim) { return checked_dim(dim, name) == nmo; }))) {
+        throw std::runtime_error("Invalid HDF5 shape for " + name + ": " + dims_to_string(dims));
     }
 
-    std::size_t count = 1;
-    for (const hsize_t dim : dims) {
-        const std::size_t sdim = checked_dim(dim, name);
-        if (sdim != 0 && count > std::numeric_limits<std::size_t>::max() / sdim) {
-            throw std::runtime_error("HDF5 dataset is too large: " + name);
-        }
-        count *= sdim;
-    }
-
+    // H5S_ALL reads the full dataset into this buffer. Check the shape and
+    // element count before allocating, including for the rank-four ERI.
+    const std::size_t count = rank == 1 ? checked_dim(dims.front(), name)
+        : rank == 2 ? checked_product({nmo, nmo}) : checked_product({nmo, nmo, nmo, nmo});
     std::vector<double> values(count);
     if (count > 0 && H5Dread(dataset.get(), H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()) < 0) {
         throw std::runtime_error("Could not read HDF5 float64 dataset: " + name);
     }
+    if (!std::all_of(values.begin(), values.end(), [](double value) { return std::isfinite(value); })) {
+        throw std::runtime_error("Non-finite data in HDF5 dataset: " + name);
+    }
     return values;
-}
-
-[[nodiscard]] std::vector<double> read_vector_f64(hid_t file, const std::string& name) {
-    return read_f64_dataset_raw(file, name, 1);
-}
-
-[[nodiscard]] MatrixReal read_matrix_f64(hid_t file, const std::string& name) {
-    H5Object dataset(H5Dopen2(file, name.c_str(), H5P_DEFAULT), H5Dclose);
-    if (dataset.get() < 0) {
-        throw std::runtime_error("Could not open HDF5 dataset: " + name);
-    }
-    const std::vector<hsize_t> dims = dataset_shape(dataset.get(), name);
-    if (dims.size() != 2) {
-        throw std::runtime_error("HDF5 dataset " + name + " has shape " + dims_to_string(dims) + ", expected a matrix");
-    }
-    const std::size_t rows = checked_dim(dims[0], name);
-    const std::size_t cols = checked_dim(dims[1], name);
-    std::vector<double> values(rows * cols);
-    if (!values.empty() && H5Dread(dataset.get(), H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()) < 0) {
-        throw std::runtime_error("Could not read HDF5 float64 matrix: " + name);
-    }
-    return MatrixReal(rows, cols, std::move(values));
-}
-
-[[nodiscard]] Tensor4Real read_tensor4_f64(hid_t file, const std::string& name) {
-    H5Object dataset(H5Dopen2(file, name.c_str(), H5P_DEFAULT), H5Dclose);
-    if (dataset.get() < 0) {
-        throw std::runtime_error("Could not open HDF5 dataset: " + name);
-    }
-    const std::vector<hsize_t> dims = dataset_shape(dataset.get(), name);
-    if (dims.size() != 4) {
-        throw std::runtime_error("HDF5 dataset " + name + " has shape " + dims_to_string(dims) + ", expected a rank-4 tensor");
-    }
-    const std::size_t n0 = checked_dim(dims[0], name);
-    const std::size_t n1 = checked_dim(dims[1], name);
-    const std::size_t n2 = checked_dim(dims[2], name);
-    const std::size_t n3 = checked_dim(dims[3], name);
-    std::vector<double> values(n0 * n1 * n2 * n3);
-    if (!values.empty() && H5Dread(dataset.get(), H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()) < 0) {
-        throw std::runtime_error("Could not read HDF5 float64 rank-4 tensor: " + name);
-    }
-    return Tensor4Real(n0, n1, n2, n3, std::move(values));
 }
 
 template <typename T>
@@ -164,27 +124,21 @@ template <typename T>
     if (attr.get() < 0) {
         throw std::runtime_error("Could not open HDF5 file attribute: " + name);
     }
+    // H5Aread reads every element in the attribute. The destination below
+    // contains exactly one T, so require a scalar dataspace before reading.
+    H5Object space(H5Aget_space(attr.get()), H5Sclose);
+    if (space.get() < 0 || H5Sget_simple_extent_type(space.get()) != H5S_SCALAR) {
+        throw std::runtime_error("Expected scalar HDF5 attribute: " + name);
+    }
+    H5Object type(H5Aget_type(attr.get()), H5Tclose);
+    if (type.get() < 0 || H5Tget_class(type.get()) != H5Tget_class(native_type)) {
+        throw std::runtime_error("Invalid numeric type for HDF5 attribute: " + name);
+    }
     T value{};
     if (H5Aread(attr.get(), native_type, &value) < 0) {
         throw std::runtime_error("Could not read HDF5 file attribute: " + name);
     }
     return value;
-}
-
-void validate_input(const GwInput& input) {
-    const std::size_t nmo = input.mo_energy.size();
-    if (nmo == 0) {
-        throw std::runtime_error("HDF5 input error: mo_energy is empty");
-    }
-    if (input.nocc == 0 || input.nocc >= nmo) {
-        throw std::runtime_error("HDF5 input error: nocc must be in [1, nmo-1]");
-    }
-    if (input.vxc_mo.rows() != nmo || input.vxc_mo.cols() != nmo) {
-        throw std::runtime_error("HDF5 input error: vxc_mo shape does not match mo_energy length");
-    }
-    if (input.eri_mo.dim0() != nmo || input.eri_mo.dim1() != nmo || input.eri_mo.dim2() != nmo || input.eri_mo.dim3() != nmo) {
-        throw std::runtime_error("HDF5 input error: eri_mo shape does not match mo_energy length");
-    }
 }
 
 } // namespace
@@ -196,18 +150,21 @@ GwInput read_gw_input_hdf5(const std::string& path) {
     }
 
     GwInput input;
-    input.mo_energy = read_vector_f64(file.get(), "/mo_energy");
-    input.eri_mo = read_tensor4_f64(file.get(), "/eri_mo");
-    input.vxc_mo = read_matrix_f64(file.get(), "/vxc_mo");
-
+    // Use the energy vector to establish nmo and validate scalar metadata
+    // before allocating either of the larger integral arrays.
+    input.mo_energy = read_f64_dataset(file.get(), "/mo_energy", 1);
+    const std::size_t nmo = input.mo_energy.size();
     const long long nocc_i64 = read_scalar_attribute<long long>(file.get(), "nocc", H5T_NATIVE_LLONG);
-    if (nocc_i64 < 0) {
-        throw std::runtime_error("HDF5 input error: nocc attribute is negative");
+    if (nocc_i64 <= 0 || static_cast<unsigned long long>(nocc_i64) >= nmo) {
+        throw std::runtime_error("HDF5 input error: nocc must be in [1, nmo-1]");
     }
     input.nocc = static_cast<std::size_t>(nocc_i64);
     input.fermi_energy = read_scalar_attribute<double>(file.get(), "fermi_energy", H5T_NATIVE_DOUBLE);
-
-    validate_input(input);
+    if (!std::isfinite(input.fermi_energy)) {
+        throw std::runtime_error("HDF5 input error: fermi_energy must be finite");
+    }
+    input.vxc_mo = MatrixReal(nmo, nmo, read_f64_dataset(file.get(), "/vxc_mo", 2, nmo));
+    input.eri_mo = Tensor4Real(nmo, nmo, nmo, nmo, read_f64_dataset(file.get(), "/eri_mo", 4, nmo));
     return input;
 }
 

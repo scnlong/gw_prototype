@@ -1,0 +1,631 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[a4paper,margin=25mm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,tabularx,array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{xurl}
+\usepackage[colorlinks=true,linkcolor=blue!45!black,urlcolor=blue!45!black]{hyperref}
+\hypersetup{
+  pdftitle={miniGW Implementation Guide},
+  pdfauthor={miniGW developer documentation},
+  pdfsubject={Numerical workflow, C++ conventions, and parallel backends}
+}
+
+\definecolor{codebackground}{RGB}{245,247,249}
+\lstset{
+  basicstyle=\small\ttfamily,
+  backgroundcolor=\color{codebackground},
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  breaklines=true,
+  xleftmargin=0.5em,
+  xrightmargin=0.5em,
+  aboveskip=0.7em,
+  belowskip=0.7em
+}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\setlength{\emergencystretch}{2em}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\ii}{\mathrm{i}}
+
+\title{\textbf{miniGW Implementation Guide}\\
+\large Numerical workflow, C++ conventions, and parallel backends}
+\author{miniGW developer documentation}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+miniGW computes a diagonal molecular \(G_0W_0\) correction from a restricted
+mean-field reference prepared by PySCF. This guide follows the implementation
+from the HDF5 input through the imaginary-frequency self-energy to the
+quasiparticle equation. It explains which C++ facilities the code uses, how
+orbital indices map to storage, and how the host, MPI, and CUDA paths keep
+the same numerical operations while assigning data and work differently.
+\end{abstract}
+
+\tableofcontents
+\clearpage
+
+\section{Architecture and entry points}
+
+The CLI executable is \code{gw}. It is linked to \code{gwcore}, with optional
+linear-algebra libraries attached through the CMake interface target
+\path{gw_linalg_backends}. The numerical entry point is \path{gw::run_g0w0}.
+It takes \code{GwInput} and \code{GwSettings} by const reference. The module
+boundaries follow the data flow.
+
+\noindent\begin{tabularx}{\linewidth}{@{}L{0.34\linewidth}Y@{}}
+\toprule
+Source area & Responsibility \\
+\midrule
+\path{src/main.cpp}, \path{src/cli.cpp}, \path{src/io.cpp}
+  & Parse arguments, set execution policy, manage the log, and write final results. \\
+\path{src/hdf5_input.cpp}
+  & Validate and load the PySCF file into owning C++ arrays. \\
+\path{include/gw/}, \path{src/gw/gw.cpp}, \path{src/gw/sigma.cpp}
+  & Represent orbitals and integrals, construct the quadrature grid, and express the GW workflow and its numerical kernels. \\
+\path{src/execution.cpp}, \path{src/gw/sigma_c_driver.cpp}
+  & Select frequency scheduling, construct the screening workspace, accumulate timings, and combine partial self-energies. \\
+\path{src/linalg/}, \path{src/matrix/}, \path{src/workspace/}
+  & Connect linear algebra providers to host, block-cyclic, and device storage. \\
+\path{src/gw/pade.cpp}, \path{src/gw/qp_solver.cpp}
+  & Continue the imaginary-axis self-energy and solve the diagonal quasiparticle equation. \\
+\bottomrule
+\end{tabularx}\par\medskip
+
+A normal run proceeds as follows.
+\begin{enumerate}
+  \item \code{main} creates an MPI context, parses the CLI, and validates the
+    requested backend and parallel configuration. In an MPI run, each rank
+    reads the same input bundle. The root rank owns the log and output files.
+  \item \path{run_g0w0} constructs \code{OrbitalSpace},
+    \code{MolecularIntegrals}, and \code{ParticleHoleBasis}. It builds the
+    quadrature grid and computes the exchange matrix.
+  \item \path{compute_sigma_c_with_backend} selects a workspace and fills the
+    requested rows of the imaginary-axis correlation self-energy. The
+    driver combines frequency columns when the execution mode distributes them.
+  \item \path{solve_qp_energies} fits a Pad\'e approximation per requested
+    orbital and returns quasiparticle energies and residuals. The CLI writes
+    the sampled and continued self-energies and the final energy table.
+\end{enumerate}
+
+Backend selection and frequency scheduling are separate runtime choices.
+The host BLAS/LAPACK backend can schedule frequencies serially, through
+MPI distribution, or through OpenMP worksharing. The selected backend
+determines which memory layout and solver implementation the driver can use.
+
+\section{C++ standards and implementation idioms}
+
+\path{CMakeLists.txt} requires CMake 3.21 and configures ordinary C++
+translation units for \textbf{ISO C++20} with compiler language extensions
+disabled. The CUDA target compiles its \code{.cu} translation units in
+\textbf{CUDA C++17} mode. The \path{cxx_std_20} compile feature on that
+target describes its C++ consumers. The \path{CUDA_STANDARD} property
+controls the separate CUDA language mode. Shared headers used by the
+\code{.cu} files therefore need to be compatible with C++17.
+
+The versions below identify when a feature entered the standard. Older
+features remain valid in both language modes. The WG21 working drafts
+provide the language and standard-library definitions
+\cite{cpp17,cpp20}.
+
+\noindent\begin{tabularx}{\linewidth}{@{}L{0.15\linewidth}L{0.34\linewidth}Y@{}}
+\toprule
+Standard & Features used & Examples and role in miniGW \\
+\midrule
+C++98/03 & Class templates, overloads, virtual functions, RAII,
+\path{std::vector}, \path{std::complex}, \code{extern "C"}
+& \path{Matrix<T>} reuses the same storage logic for real and complex values.
+The \code{Backend} interface expresses runtime polymorphism. The external
+linear-algebra declarations request C linkage. \\
+C++11 & Deduced \code{auto}, range-based \code{for}, scoped enums,
+\code{constexpr}, \code{noexcept}, \code{override}, \code{final},
+\code{= delete}, \code{= default}, lambdas, move semantics
+& \code{FrequencyParallelMode} is a scoped enum.
+\code{H5Object} is move-only. \code{std::move} makes a source eligible for
+moving, and the move operation transfers the owned handle. \\
+C++11 library and storage & \path{std::unique_ptr}, \path{std::shared_ptr},
+\path{std::make_shared}, \path{std::chrono}, \path{std::atomic},
+\path{std::exception_ptr}, \path{thread_local}
+& Workspaces own resources, distributed matrices share a BLACS grid,
+profiling uses a monotonic clock, and execution threads keep a scoped
+kernel policy. Workers store an exception for rethrow after the join. \\
+C++14 & \path{std::make_unique}, generic lambdas
+& Private workspace implementations are allocated with
+\path{std::make_unique<Impl>}. A driver validation predicate accepts
+an \code{auto} orbital-index parameter. \\
+C++17 & Structured bindings, \path{namespace gw::workspace},
+\path{[[nodiscard]]}, \path{std::optional}, \path{std::string_view},
+\path{std::filesystem}, integer \path{std::from_chars}
+& \code{auto [omegas, weights]} unpacks the quadrature return value.
+An empty optional orbital selects all states. CLI integer parsing
+checks the end pointer and conversion status. \\
+C++20 & Designated initialization of aggregates
+& CPU provider methods initialize \code{BackendCapabilities} with
+named fields such as \code{.family} and \path{.thread_safe}.
+Fields appear in declaration order. \\
+\bottomrule
+\end{tabularx}\par\medskip
+
+\paragraph{Reading the syntax in context.}
+The first line below declares two local variables with C++17 structured
+binding. The second uses C++20 aggregate initialization. It shows the
+capability fields relevant to host frequency worksharing. Remaining fields
+take their default member initializers.
+
+\begin{lstlisting}[language=C++]
+auto [omegas, weights] = generate_transformed_legendre_grid(nfreq);
+auto caps = linalg::BackendCapabilities{
+    .family = linalg::BackendFamily::LocalHost,
+    .thread_safe = true,
+    .uses_internal_threads = true
+};
+\end{lstlisting}
+
+\paragraph{Lifetime and ownership.}
+RAII ties release operations to destructors. HDF5 handles carry both their
+identifier and the corresponding close function. The CUDA-facing headers
+use a forward-declared \code{Impl} owned by a \code{unique\_ptr}, which keeps
+CUDA headers out of ordinary C++ callers. The out-of-line destructor can
+see the complete type. A \code{DeviceComplexPanelView} borrows a device
+pointer and records its shape and device ID. Its contents are valid up to
+the next panel fill or destruction of the source. Host panel sources
+likewise borrow the integral and particle-hole objects, which must outlive
+the sources.
+
+\paragraph{External APIs.}
+\path{#pragma omp} directives are supplied by OpenMP. MPI functions
+such as \path{MPI_Allreduce} and HDF5 functions such as \code{H5Dread} are
+calls to linked libraries. CUDA qualifiers such as \path{__global__} and
+kernel launches with \path{<<<grid,block>>>} are CUDA language extensions
+\cite{openmp,mpi,cuda}. C linkage disables C++ name mangling for the
+Fortran-named BLAS, LAPACK, and ScaLAPACK entry points. The library must
+still match the declared integer, complex, and calling conventions.
+
+\section{Input, indices, and memory layout}
+
+\path{pyscf_prep/pyscf_g0w0_prep.py} prepares the molecular orbitals,
+transforms two-electron integrals from the AO basis, and writes
+\path{gw_input.h5}. The arrays use C order and the energy unit is Hartree.
+The reader preserves the supplied ERI axis order.
+
+\noindent\begin{tabularx}{\linewidth}{@{}L{0.27\linewidth}L{0.25\linewidth}Y@{}}
+\toprule
+Input field & Shape or type & Interpretation \\
+\midrule
+\path{/mo_energy} & \(M\) real values & MO energies \(\epsilon_p\), with
+occupied orbitals first. Its length determines \(M\). \\
+\path{/vxc_mo} & \(M\times M\) real & Exchange-correlation potential in
+the MO basis. \\
+\path{/eri_mo} & \(M\times M\times M\times M\) real &
+Four-index integrals, accessed as \code{eri(p,q,r,s)}. \\
+\path{nocc} & Scalar integer & Occupied orbital count \(O\), with
+\(1\le O<M\). \\
+\path{fermi_energy} & Scalar floating point & Fermi reference \(\mu\). \\
+\bottomrule
+\end{tabularx}\par\medskip
+
+The reader establishes \(M\) first. It checks attribute dataspace and
+numeric class before passing the address of a scalar to \code{H5Aread}.
+Each dense dataset's rank and shape are checked before allocation.
+Dimensions are converted to \path{std::size_t} and their product is
+checked for overflow. The double buffers are checked for finite values.
+Dimension checks matter independently of whether a host has sufficient
+memory to hold the array.
+
+\paragraph{Orbital and particle-hole ordering.}
+CLI orbital indices start at one. Numerical indices start at zero.
+With \(A=M-O\) virtual orbitals and \(P=OA\) particle-hole pairs, an occupied
+index \(i\) and local virtual index \(\alpha\) are stored as
+\[
+  h=iA+\alpha,\qquad
+  i=\lfloor h/A\rfloor,\quad \alpha=h\bmod A,\quad
+  a=O+\alpha,\quad \Delta_h=\epsilon_a-\epsilon_i .
+\]
+The list of pairs stores both \(\alpha\) and the global MO index \(a\).
+Every backend uses the same ordering for the rows of the coupling panels,
+the rows and columns of \(V_{\mathrm{ph}}\), and the entries of the
+polarizability diagonal.
+
+\paragraph{Storage convention.}
+The host matrix offset is \(i n_{\mathrm{col}}+j\). For a rank-four
+tensor it is \(((i n_1+j)n_2+k)n_3+l\). BLACS matrices instead hold
+column-major local blocks with offset \(i_{\mathrm{loc}}+
+j_{\mathrm{loc}}\operatorname{LLD}\). GPU matrices and panels are explicitly
+packed column-major for cuBLAS and cuSolver. The matching mathematical
+indices carry across all three representations. Release builds rely on
+valid dimensions and indices in hot indexing operators. The mutable
+\code{data()} accessor is for element access and transfer of the flat buffer.
+Resizing the vector independently would invalidate the container's shape.
+
+\section{Numerical workflow}
+\label{sec:numerics}
+
+\subsection{Quadrature, exchange, and polarizability}
+
+\path{generate_transformed_legendre_grid} finds Gauss--Legendre nodes
+\(y_\ell\) and weights \(w_\ell^{\mathrm{GL}}\) on \((-1,1)\). It maps them
+to the positive frequency axis,
+\[
+  \omega_\ell=\tfrac12\frac{1+y_\ell}{1-y_\ell},\qquad
+  w_\ell=\frac{w_\ell^{\mathrm{GL}}}{(1-y_\ell)^2}.
+\]
+The second expression includes the Jacobian of the map. The ordered
+positive frequencies are stored as real numbers for output, and a complex
+array \(\ii\omega_\ell\) is built for the calculation. The external and
+integration frequency loops use the same grid with separate loop indices.
+
+\path{calculate_exchange} evaluates the full MO exchange matrix
+\[
+  \Sigma_x(p,q)=-\sum_{i\ \mathrm{occ}}\operatorname{eri}(p,i,q,i).
+\]
+The QP solver uses its diagonal. With a particle-hole index \(h=(i,a)\), the
+polarizability routine computes
+\[
+  D_{hh}(\ii\omega)=
+  2\left[
+      \frac{1}{\ii\omega-\Delta_h+\ii\eta}
+     -\frac{1}{\ii\omega+\Delta_h-\ii\eta}
+    \right].
+\]
+The factor of two is the restricted closed-shell spin factor.
+The implementation stores \(D\) as a vector. It constructs the Coulomb
+matrix with \((V_{\mathrm{ph}})_{jb,ia}=\operatorname{eri}(j,b,i,a)\).
+
+\subsection{Dielectric construction and panel contraction}
+
+The production workspaces use the left dielectric representation
+\begin{align}
+  E_L &= I-DV_{\mathrm{ph}}, &
+  (E_L)_{rs} &= \delta_{rs}-D_{rr}(V_{\mathrm{ph}})_{rs},\\
+  W_c &= E_L^{-1}D, &
+  (W_c)_{rs} &= (E_L^{-1})_{rs}D_{ss}.
+\end{align}
+Left multiplication by \(D\) scales rows. The final right multiplication
+scales columns. Host screening obtains \(E_L^{-1}\) through the backend.
+The distributed and CUDA paths use LU factorization and solve against the
+identity to obtain it. This approach avoids explicitly forming
+\(V_{\mathrm{ph}}^{-1}\), which is problematic when the particle-hole
+products are nearly linearly dependent. The older function
+\path{calculate_w_0_c_matrix} is still available for callers that supply
+an inverse Coulomb matrix. The driver uses the workspace formulation.
+
+For a fixed output orbital \(p\), pack consecutive intermediate orbitals
+\(k=k_0+j\) into columns of a panel \(X\) of shape \(P\times b\):
+\[
+  X_{h,j}=\operatorname{eri}(p,k_0+j,i_h,a_h),\qquad
+  Y=W_cX,\qquad q_j=\sum_h X_{h,j}Y_{h,j}.
+\]
+The input panel is real, and the contraction is written as \(X_j^T Y_j\).
+One GEMM applies \(W_c\) to multiple \(k\) orbitals. Only the diagonal of
+\(X^T Y\) is needed, so the code reduces column-wise to \(b\) complex
+scalars. The last panel can be narrower than the configured size. This
+avoids keeping a fully materialized \(M\times M\times P\) coupling tensor.
+
+For external frequency \(\ii\omega_n\), define
+\(z_{nk}=\ii\omega_n+\mu-\epsilon_k\). The driver accumulates
+\[
+  \Sigma_c(p,\ii\omega_n)
+  =-\frac{1}{\pi}\sum_{\ell} w_\ell\sum_{k}
+      \frac{z_{nk}}{z_{nk}^{\,2}-(\ii\omega_\ell)^2}
+      q_{pk}(\ii\omega_\ell).
+\]
+An outer iteration owns one result column. Its inner loop builds \(D\)
+and \(W_c\) for each integration point and visits the requested states and
+their panels. The loop order repeats the dielectric construction for
+each external frequency. Reordering the calculation to share that work
+would change the scheduling and memory requirements.
+
+\subsection{Pad\'e continuation and the QP equation}
+
+The continuation routine limits the number of coefficients to the
+available samples. With more than one coefficient, it takes integer
+strides through the samples and includes the last point. For selected
+arguments \(z_i\) and values \(s_i\), the implementation starts with
+\(g_{i0}=s_i\) and constructs reciprocal differences,
+\[
+  g_{ij} =
+  \frac{g_{j-1,j-1}-g_{i,j-1}}
+       {(z_i-z_{j-1})g_{i,j-1}},\qquad i\ge j.
+\]
+The coefficients are \(g_{jj}\). Evaluation proceeds backwards through the
+nested denominators. The implementation floors very small denominators
+at \(10^{-20}\) in the arithmetic. This regularization does not ensure a
+well-conditioned continuation near a pole. One coefficient gives a
+constant continuation.
+
+Starting from \(\epsilon_p\), the QP solver evaluates the fixed-point map
+\[
+  F_p(E)=\epsilon_p+\operatorname{Re}\Sigma_c^{\mathrm{Pad\acute{e}}}
+  (p,E-\mu)+\Sigma_x(p,p)-V_{\mathrm{xc}}(p,p).
+\]
+It accepts a candidate \(E\) when \(\lvert F_p(E)-E\rvert<10^{-6}\) Hartree
+and checks the candidate after the last of at most 200 updates.
+The energy is \code{NaN} for a failed or unrequested state. A finite
+residual can describe an unconverged candidate. A non-finite iteration
+leaves an infinite residual, and an unrequested state has neither a
+residual nor a computed energy. The CLI reports orbital failures and
+returns a nonzero status after writing the available results.
+
+\section{Parallel execution and backend design}
+
+\subsection{Workspace boundaries}
+
+\code{linalg::Backend} exposes dense \code{inverse}, \code{gemm},
+\code{gemv}, and \path{quadratic_form} operations plus capability
+information. Reference and BLAS/LAPACK directly implement the host
+matrix operations. The GW driver uses specialized workspaces for
+distributed or device execution so that the dominant matrices can stay
+in their native layouts. The wrapper-style backend calls remain available
+for uses that start and end with replicated host matrices.
+
+\noindent\begin{tabularx}{\linewidth}{@{}L{0.19\linewidth}Y Y@{}}
+\toprule
+Provider & Screening storage and operations & Frequency scheduling \\
+\midrule
+Reference & Host \(V_{\mathrm{ph}}\), dielectric, and panels. Pivoted
+Gauss--Jordan inversion and explicit loops. & Serial, OpenMP, or MPI. \\
+BLAS/LAPACK & Same host shapes. Fortran BLAS for products and LAPACK
+LU/solve for the inverse. & Serial, OpenMP, or MPI. \\
+ScaLAPACK & BLACS block-cyclic matrices. ScaLAPACK LU/solve and PBLAS
+panel GEMM. & One collective group in serial mode or separate groups in MPI mode. \\
+COSMA & Same block-cyclic ownership. Uses the prefixed
+\path{cosma_pzgemm_} for panel GEMM and ScaLAPACK for LU/solve.
+& Same group scheduling as ScaLAPACK. \\
+cuBLAS/cuSolver & Workspaces and panels reside on a rank's device.
+cuSolver performs LU/solve and cuBLAS applies \(W_c\) to the panel.
+& Serial on one rank or independent frequencies across MPI ranks. \\
+\bottomrule
+\end{tabularx}\par
+
+\subsection{Host BLAS/LAPACK interface}
+
+The row-major buffer for \(A\) is the same sequence of elements as the
+column-major buffer for \(A^T\). The BLAS wrapper exploits this when
+computing \(C=\operatorname{op}(A)\operatorname{op}(B)\). It passes \(B\)
+before \(A\), swaps the output dimensions, and lets the provider compute
+\(C^T=\operatorname{op}(B)^T\operatorname{op}(A)^T\).
+The result buffer is read as row-major \(C\).
+
+For inversion, \path{zgetrf_} factors the column-major interpretation
+\(A^T\). Then \path{zgetrs_} solves against an identity matrix stored in a
+separate buffer. Interpreting \((A^T)^{-1}\) as row-major gives \(A^{-1}\).
+The wrapper checks conversion to the provider's \code{int} dimensions,
+the factorization status, and the bounds of the one-based pivot indices.
+For conjugate-transpose matrix--vector products, conjugating the computed
+\(A^T x\) is sufficient because this interface takes a real \(x\).
+
+\subsection{OpenMP and MPI frequency scheduling}
+
+\paragraph{OpenMP kernel loops.}
+The short loops that fill matrices or panels use
+\path{parallel for}, \path{schedule(static)}, and, for suitable nested
+loops, \path{collapse}. Each iteration writes its own output element.
+The runtime kernel policy uses a scoped thread-local override so
+simultaneous runs can carry different settings. The parallel frequency
+region installs that override on every worker.
+
+\paragraph{OpenMP over external frequencies.}
+On one MPI rank with a thread-safe local host backend, the driver uses
+\path{schedule(dynamic,1)} to assign complete external-frequency
+iterations to threads. Each thread owns its temporary arrays and timing
+accumulators. The shared result matrix has already been allocated, and
+different iterations write different columns. Critical sections merge
+timings and capture the first worker exception. A stored exception is
+rethrown once the parallel region has joined. In the automatic kernel
+mode, the driver disables inner OpenMP loops when a frequency-level
+parallel mode is active. Threaded BLAS has its own runtime controls,
+so tune \path{OMP_NUM_THREADS} and the provider's thread count together.
+
+\paragraph{MPI over replicated work.}
+With \(R\) ranks, world rank \(r\) computes columns
+\(r,r+R,r+2R,\ldots\) that lie in the grid. The other columns remain zero.
+A world \path{MPI_Allreduce} with sum produces the complete matrix on
+every rank. Sending chunks keeps the count passed to MPI within the
+routine's integer interface. CPU and CUDA ranks use this same
+frequency ownership rule, with per-rank workspaces.
+
+\paragraph{MPI lifetime and failure handling.}
+\code{MpiContext} initializes MPI when required, records world and
+shared-memory-local rank information, and finalizes only if it owns
+initialization. OpenMP builds request \path{MPI_THREAD_FUNNELED}. The
+numerical worker threads do local work, and the initializing thread
+handles MPI. During startup and output, ranks exchange a failure flag
+before returning or moving on. If one rank fails during the numerical
+phase, the CLI reports the error and aborts the MPI job, since other ranks
+may already be waiting in a different collective.
+
+\subsection{BLACS grids, ScaLAPACK, and COSMA}
+
+For configured ranks-per-group \(s\), world rank \(r\) is assigned
+group \(g=\lfloor r/s\rfloor\). Every rank passes the same \(s\) to the
+communicator split. The final group can be smaller. With five ranks and
+a capacity of three, the groups are \(\{0,1,2\}\) and \(\{3,4\}\). The
+actual tail size is used to validate the resulting grid.
+
+For \(G\) groups, group \(g\) processes columns \(g,g+G,g+2G,\ldots\).
+In serial mode all ranks cooperate on every external frequency in one
+group. In both modes, ranks sharing a grid enter operations in the
+same order. The driver constructs one group workspace. Its default
+requested block size is 64, bounded by the matrix extents.
+
+The grid's row count is a divisor of its size found by descending from
+the integer square root of the group size. The column count is the
+remaining factor. Along one axis with block size \(b\) and \(d\) process
+coordinates, the owner and local index of global element \(u\) are
+\[
+  \operatorname{owner}(u)=\lfloor u/b\rfloor\bmod d,\qquad
+  \operatorname{local}(u)= b\left\lfloor\frac{\lfloor u/b\rfloor}{d}\right\rfloor
+                         +(u\bmod b).
+\]
+This formula assumes source coordinate zero. \path{numroc_} computes
+local row and column counts. \path{descinit_} records the dimensions,
+blocking, BLACS context, and leading dimension. The wrappers use
+one-based submatrix starts when calling Fortran routines
+\cite{scalapack}.
+
+To construct \(W_c\), the workspace builds its owned part of \(E_L\),
+factors it with \path{pzgetrf_}, solves against a distributed identity with
+\path{pzgetrs_}, and scales columns locally. Each rank fills the part of
+the input panel assigned to its block-cyclic layout from its local copy
+of the host panel. PBLAS (or COSMA) multiplies the distributed
+matrices. Matching distributed layouts place corresponding \(X\) and
+\(Y\) entries on the same rank, so the column dots need just one
+group-local reduction of the \(b\) partial sums. Since every group member
+then sees the same self-energy, only the group leader contributes its
+completed columns to the world reduction.
+
+The COSMA path keeps the same descriptors, grids, dielectric solve, and
+column-dot reduction. It changes the GEMM provider to the prefixed
+\path{cosma_pzgemm_} symbol. GPU support in that external provider is
+declared with \path{GW_COSMA_GPU_CAPABLE}. A numerical regression can
+check the provider's answer. Runtime profiling or provider diagnostics
+are needed to observe its actual GPU execution.
+
+\subsection{Per-rank CUDA workspace}
+
+The CUDA path sets the device from the rank's shared-memory-local index.
+With \(D_{\mathrm{vis}}\) visible devices and a block size \(t\) from
+\path{--tasks-per-gpu}, the assigned device is
+\(\lfloor r_{\mathrm{local}}/t\rfloor\bmod D_{\mathrm{vis}}\).
+Ranks with no assigned frequencies join the final world collective
+without allocating a screening workspace.
+
+\code{DeviceScreeningWorkspace} uploads \(V_{\mathrm{ph}}\) once.
+It owns persistent device buffers for the left dielectric, \(W_c\),
+the polarizability vector, pivot information, and solver and contraction
+scratch storage. The host builds and uploads the polarizability.
+A CUDA kernel fills the dielectric and a second kernel applies the
+column scaling after cuSolver LU/solve. The current solve copies the
+identity right-hand side from host storage. The contraction uses
+cuBLAS GEMM, followed by a reduction kernel with one thread block per
+panel column. Threads sum strided row subsets and combine the partials
+in shared memory. The host receives one complex number per column.
+
+\code{DevicePqPhPanelView} has two storage paths.
+\begin{itemize}
+  \item Full ERI residency uploads the C-order tensor and generates the
+    panel on the GPU with the stored occupied and virtual index arrays.
+  \item Streaming keeps the full tensor on the host. A pinned host buffer
+    holds one column-major panel, which is copied to the device.
+\end{itemize}
+The automatic choice compares the estimated buffer sizes with a
+conservative fraction of available device memory. If the optional full
+ERI allocation fails for lack of device memory, it falls back to
+streaming. Capacity for panels is bounded initially by \(M\), and scratch
+buffers can accommodate short panels without being shrunk.
+Element offsets use wide arithmetic before multiplication. Blocks,
+leading dimensions, and provider dimensions still need to fit their API
+ranges. The device view records the allocation's device identity so a
+workspace can reject a panel from a different GPU.
+
+\section{Scaling, diagnostics, and verification}
+
+Let \(N_\omega\) be the number of imaginary-frequency points, \(S\) the
+number of requested states, \(P=OA\), and \(b\) the actual panel width.
+The full ERI tensor contains \(M^4\) doubles and is replicated across
+ranks. Currently \code{GwInput} and the owning \code{MolecularIntegrals}
+coexist during the run, so the dominant ERI payload is also copied
+within each rank. Dense screening matrices contain \(P^2\) elements
+each. A host or GPU workspace holds full matrices, whereas a balanced
+block-cyclic group distributes most screening storage over its ranks.
+One contraction panel contains \(Pb\) elements. This reduces panel
+storage and leaves the \(M^4\) input cost in place.
+
+The current external-first loop builds \(W_c\) \(N_\omega^2\) times
+across the logical frequency pairs. With conventional dense arithmetic, the
+dielectric factorization and solve cost \(O(P^3)\) per evaluation.
+The dense panel application contributes
+\(O(N_\omega^2 S M P^2)\) arithmetic overall. A larger panel changes
+batching, communication frequency, and peak scratch memory without
+changing this asymptotic count. For large systems, replicated ERIs and
+dense screening remain the main limits. Density fitting, out-of-core
+integral storage, and off-diagonal QP diagonalization are outside the
+current implementation.
+
+\paragraph{Reading diagnostic output.}
+\path{src/memory_footprint.cpp} estimates array and workspace sizes.
+Treat it as a planning estimate. Allocator overhead, provider workspace,
+process-grid imbalance, and the runtime CPU/GPU mode affect observed
+memory. Profiling distinguishes a measured wall interval from time
+accumulated over inner operations and OpenMP workers. The root log
+does not aggregate every rank's timing. Accumulated time can exceed
+wall time in a threaded run.
+
+\paragraph{Output contract.}
+\path{E_c_before_Pade.out} stores one complex pair per external-frequency
+point. \path{E_c.out} stores energy in eV followed by real and imaginary
+parts of the continued self-energy in Hartree. \path{gw.out} contains
+the energy table in eV and timing information. For \path{--all-states},
+orbital 1 uses the usual filenames and orbitals 2 and above use the
+suffix \path{_state_N.out}, with one-based \(N\).
+
+\paragraph{Build and regression.}
+The following commands build the default CPU/MPI configuration on a host
+with its dependencies and run the registered CTest cases.
+
+\begin{lstlisting}
+cmake -S . -B build -C cmake_install.cmake
+cmake --build build -j 4
+ctest --test-dir build --output-on-failure
+\end{lstlisting}
+
+\path{cmake/AddRegressionTests.cmake} registers H\(_2\)O reference
+comparisons according to the enabled providers. The preparation
+fixture clears old outputs. The compute fixture must succeed before
+the corresponding comparisons run, including when a compare-only
+selection pulls in its prerequisites. Tests cover imaginary-axis
+components, selected QP energies, and the reference real-axis Pad\'e
+curve. The C++ and CLI checks exercise failure cases in the QP solver,
+OpenMP worker exceptions when enabled, output handling, and MPI startup.
+Selecting a test rank count of at least five enables the uneven-group
+case when ScaLAPACK is built. CUDA and COSMA runs depend on the linked
+providers and access to a suitable GPU environment. Use tolerances when
+comparing backends because floating-point reductions can sum terms in
+different orders.
+
+\section{Suggested reading order}
+
+Start with \path{src/gw/gw.cpp} for the high-level workflow. Read
+\path{src/gw/sigma.cpp} and \path{src/workspace/screening_workspace.cpp}
+together to connect the formulas in Section~\ref{sec:numerics} to the host
+implementation. Then follow \path{src/gw/sigma_c_driver.cpp} into the
+distributed or CUDA workspace that interests you. The ownership and
+storage contracts are in the corresponding headers under
+\path{include/workspace/} and \path{include/matrix/}. The repository's
+\path{docs/formulation.md}, \path{docs/data_layout.md}, and
+\path{docs/linalg_backend_interface.md} provide more focused notes.
+
+\begin{thebibliography}{9}
+\bibitem{cpp17}
+ISO C++ Working Group, \emph{Working Draft, Standard for Programming Language
+C++}, N4659, 2017.
+\url{https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2017/n4659.pdf}
+\bibitem{cpp20}
+ISO C++ Working Group, \emph{Working Draft, Standard for Programming Language
+C++}, N4861, 2020.
+\url{https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2020/n4861.pdf}
+\bibitem{openmp}
+OpenMP Architecture Review Board.
+\emph{OpenMP API Specification 5.2}, Section 11.5.
+\url{https://www.openmp.org/spec-html/5.2/openmpse66.html}
+\bibitem{mpi}
+MPI Forum, \emph{MPI: A Message-Passing Interface Standard}, Version 4.1.
+\url{https://www.mpi-forum.org/docs/mpi-4.1/mpi41-report.pdf}
+\bibitem{scalapack}
+ScaLAPACK developers, \emph{ScaLAPACK Users' Guide}, chapters on
+block-cyclic distribution and local storage.
+\url{https://www.netlib.org/scalapack/slug/scalapack_slug.html}
+\bibitem{cuda}
+NVIDIA, \emph{CUDA Programming Guide}, Writing SIMT Kernels.
+\url{https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html}
+\end{thebibliography}
+
+\end{document}

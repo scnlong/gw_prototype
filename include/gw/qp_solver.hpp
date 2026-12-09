@@ -16,6 +16,7 @@ std::vector<double> solve_qp_energies(const OrbitalSpace& orbitals,
                                       const MatrixComplex& sigma_c_im_points,
                                       const std::vector<Complex>& omega_im,
                                       const std::vector<std::size_t>& states,
-                                      const GwSettings& settings);
+                                      const GwSettings& settings,
+                                      std::vector<double>* residual_out = nullptr);
 
 } // namespace gw

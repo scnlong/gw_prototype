@@ -22,6 +22,18 @@ function(gw_set_test_labels labels)
     )
 endfunction()
 
+function(gw_add_output_setup test_name test_dir)
+    # The setup fixture removes stale results before the compute fixture
+    # runs. A compare-only CTest selection still executes both prerequisites.
+    foreach(file E_c_before_Pade.out E_c.out gw.out)
+        list(APPEND old_outputs "${test_dir}/${file}")
+    endforeach()
+    add_test(NAME ${test_name}
+        COMMAND ${CMAKE_COMMAND} -DOUTPUT_DIR=${test_dir} "-DOLD_OUTPUTS=${old_outputs}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/PrepareRegressionOutput.cmake")
+    set_tests_properties(${test_name} PROPERTIES FIXTURES_SETUP ${test_name})
+endfunction()
+
 function(gw_add_component_compare_test test_name reference_dir output_dir rtol atol dependency labels)
     add_test(
         NAME ${test_name}
@@ -37,7 +49,7 @@ function(gw_add_component_compare_test test_name reference_dir output_dir rtol a
 
     set_tests_properties(${test_name}
         PROPERTIES
-            DEPENDS ${dependency}
+            FIXTURES_REQUIRED ${dependency}
             LABELS "${labels}"
     )
 endfunction()
@@ -58,7 +70,7 @@ function(gw_add_energy_summary_compare_test test_name reference_dir output_dir r
 
     set_tests_properties(${test_name}
         PROPERTIES
-            DEPENDS ${dependency}
+            FIXTURES_REQUIRED ${dependency}
             LABELS "${labels}"
     )
 endfunction()
@@ -67,11 +79,7 @@ function(gw_add_h2o_reference_test)
     set(test_dir "${GW_REGRESSION_OUTPUT_ROOT}/h2o_serial")
     set(labels "serial;cpu")
 
-    add_test(
-        NAME serial_h2o_reference_run
-        COMMAND
-            ${CMAKE_COMMAND} -E make_directory "${test_dir}"
-    )
+    gw_add_output_setup(serial_h2o_reference_run "${test_dir}")
 
     add_test(
         NAME serial_h2o_reference_compute
@@ -109,10 +117,20 @@ function(gw_add_h2o_reference_test)
         "${labels}"
     )
 
+    add_test(NAME serial_h2o_pade_curve_compare
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compare_reference.py"
+            --comparison pade-curve
+            --reference-file "${GW_REFERENCE_H2O_DIR}/E_c.out"
+            --output-file "${test_dir}/E_c.out"
+            --rtol 1e-5 --atol 2e-6)
+    set_tests_properties(serial_h2o_pade_curve_compare PROPERTIES
+        LABELS "${labels}" FIXTURES_REQUIRED serial_h2o_reference_compute)
+
     set_tests_properties(serial_h2o_reference_compute
         PROPERTIES
             PROCESSORS 1
-            DEPENDS serial_h2o_reference_run
+            FIXTURES_REQUIRED serial_h2o_reference_run
+            FIXTURES_SETUP serial_h2o_reference_compute
     )
 
     gw_set_test_labels("${labels}"
@@ -130,11 +148,7 @@ function(gw_add_h2o_pyscf_test)
     set(test_dir "${GW_REGRESSION_OUTPUT_ROOT}/h2o_pyscf")
     set(labels "serial;cpu;pyscf")
 
-    add_test(
-        NAME pyscf_h2o_reference_run
-        COMMAND
-            ${CMAKE_COMMAND} -E make_directory "${test_dir}"
-    )
+    gw_add_output_setup(pyscf_h2o_reference_run "${test_dir}")
 
     add_test(
         NAME pyscf_h2o_reference_compute
@@ -165,12 +179,13 @@ function(gw_add_h2o_pyscf_test)
     set_tests_properties(pyscf_h2o_reference_compute
         PROPERTIES
             PROCESSORS 1
-            DEPENDS pyscf_h2o_reference_run
+            FIXTURES_REQUIRED pyscf_h2o_reference_run
+            FIXTURES_SETUP pyscf_h2o_reference_compute
     )
 
     set_tests_properties(pyscf_h2o_reference_compare
         PROPERTIES
-            DEPENDS pyscf_h2o_reference_compute
+            FIXTURES_REQUIRED pyscf_h2o_reference_compute
     )
 
     gw_set_test_labels("${labels}"
@@ -188,11 +203,7 @@ function(gw_add_h2o_blas_lapack_test)
     set(test_dir "${GW_REGRESSION_OUTPUT_ROOT}/h2o_blas_lapack")
     set(labels "serial;cpu;lapack")
 
-    add_test(
-        NAME blas_lapack_h2o_reference_run
-        COMMAND
-            ${CMAKE_COMMAND} -E make_directory "${test_dir}"
-    )
+    gw_add_output_setup(blas_lapack_h2o_reference_run "${test_dir}")
 
     add_test(
         NAME blas_lapack_h2o_reference_compute
@@ -233,7 +244,8 @@ function(gw_add_h2o_blas_lapack_test)
     set_tests_properties(blas_lapack_h2o_reference_compute
         PROPERTIES
             PROCESSORS ${GW_TEST_MPI_RANKS}
-            DEPENDS blas_lapack_h2o_reference_run
+            FIXTURES_REQUIRED blas_lapack_h2o_reference_run
+            FIXTURES_SETUP blas_lapack_h2o_reference_compute
     )
 
     gw_set_test_labels("${labels}"
@@ -250,11 +262,7 @@ function(gw_add_h2o_mpi_blas_lapack_test)
     set(test_dir "${GW_REGRESSION_OUTPUT_ROOT}/h2o_mpi")
     set(labels "mpi;cpu")
 
-    add_test(
-        NAME mpi_h2o_reference_run
-        COMMAND
-            ${CMAKE_COMMAND} -E make_directory "${test_dir}"
-    )
+    gw_add_output_setup(mpi_h2o_reference_run "${test_dir}")
 
     add_test(
         NAME mpi_h2o_reference_compute
@@ -297,7 +305,8 @@ function(gw_add_h2o_mpi_blas_lapack_test)
     set_tests_properties(mpi_h2o_reference_compute
         PROPERTIES
             PROCESSORS ${GW_TEST_MPI_RANKS}
-            DEPENDS mpi_h2o_reference_run
+            FIXTURES_REQUIRED mpi_h2o_reference_run
+            FIXTURES_SETUP mpi_h2o_reference_compute
     )
 
     gw_set_test_labels("${labels}"
@@ -314,11 +323,7 @@ function(gw_add_h2o_scalapack_test)
     set(test_dir "${GW_REGRESSION_OUTPUT_ROOT}/h2o_scalapack")
     set(labels "mpi;cpu;scalapack")
 
-    add_test(
-        NAME scalapack_h2o_reference_run
-        COMMAND
-            ${CMAKE_COMMAND} -E make_directory "${test_dir}"
-    )
+    gw_add_output_setup(scalapack_h2o_reference_run "${test_dir}")
 
     add_test(
         NAME scalapack_h2o_reference_compute
@@ -361,7 +366,8 @@ function(gw_add_h2o_scalapack_test)
     set_tests_properties(scalapack_h2o_reference_compute
         PROPERTIES
             PROCESSORS ${GW_TEST_MPI_RANKS}
-            DEPENDS scalapack_h2o_reference_run
+            FIXTURES_REQUIRED scalapack_h2o_reference_run
+            FIXTURES_SETUP scalapack_h2o_reference_compute
     )
 
     gw_set_test_labels("${labels}"
@@ -371,18 +377,14 @@ function(gw_add_h2o_scalapack_test)
 endfunction()
 
 function(gw_add_h2o_cosma_cuda_test)
-    if(NOT GW_ENABLE_MPI OR NOT GW_ENABLE_SCALAPACK OR NOT GW_ENABLE_COSMA OR NOT GW_ENABLE_CUDA)
+    if(NOT GW_ENABLE_MPI OR NOT GW_ENABLE_COSMA OR NOT GW_COSMA_GPU_CAPABLE)
         return()
     endif()
 
     set(test_dir "${GW_REGRESSION_OUTPUT_ROOT}/h2o_cosma_cuda")
     set(labels "mpi;cuda;cosma")
 
-    add_test(
-        NAME cosma_cuda_h2o_reference_run
-        COMMAND
-            ${CMAKE_COMMAND} -E make_directory "${test_dir}"
-    )
+    gw_add_output_setup(cosma_cuda_h2o_reference_run "${test_dir}")
 
     add_test(
         NAME cosma_cuda_h2o_reference_compute
@@ -427,7 +429,8 @@ function(gw_add_h2o_cosma_cuda_test)
         PROPERTIES
             PROCESSORS ${GW_TEST_MPI_RANKS}
             RESOURCE_LOCK gpu
-            DEPENDS cosma_cuda_h2o_reference_run
+            FIXTURES_REQUIRED cosma_cuda_h2o_reference_run
+            FIXTURES_SETUP cosma_cuda_h2o_reference_compute
     )
 
     set_tests_properties(
@@ -446,11 +449,7 @@ function(gw_add_h2o_cublas_serial_test)
     set(test_dir "${GW_REGRESSION_OUTPUT_ROOT}/h2o_cublas_serial")
     set(labels "serial;cuda")
 
-    add_test(
-        NAME h2o_cublas_serial_run
-        COMMAND
-            ${CMAKE_COMMAND} -E make_directory "${test_dir}"
-    )
+    gw_add_output_setup(h2o_cublas_serial_run "${test_dir}")
 
     add_test(
         NAME h2o_cublas_serial_compute
@@ -492,7 +491,8 @@ function(gw_add_h2o_cublas_serial_test)
         PROPERTIES
             PROCESSORS 1
             RESOURCE_LOCK gpu
-            DEPENDS h2o_cublas_serial_run
+            FIXTURES_REQUIRED h2o_cublas_serial_run
+            FIXTURES_SETUP h2o_cublas_serial_compute
     )
 
     gw_set_test_labels("${labels}"
@@ -509,11 +509,7 @@ function(gw_add_h2o_cublas_mpi_test)
     set(test_dir "${GW_REGRESSION_OUTPUT_ROOT}/h2o_cublas_mpi")
     set(labels "mpi;cuda")
 
-    add_test(
-        NAME h2o_cublas_mpi_run
-        COMMAND
-            ${CMAKE_COMMAND} -E make_directory "${test_dir}"
-    )
+    gw_add_output_setup(h2o_cublas_mpi_run "${test_dir}")
 
     add_test(
         NAME h2o_cublas_mpi_compute
@@ -558,7 +554,8 @@ function(gw_add_h2o_cublas_mpi_test)
         PROPERTIES
             PROCESSORS ${GW_TEST_MPI_RANKS}
             RESOURCE_LOCK gpu
-            DEPENDS h2o_cublas_mpi_run
+            FIXTURES_REQUIRED h2o_cublas_mpi_run
+            FIXTURES_SETUP h2o_cublas_mpi_compute
     )
 
     gw_set_test_labels("${labels}"
@@ -575,3 +572,26 @@ gw_add_h2o_scalapack_test()
 gw_add_h2o_cosma_cuda_test()
 gw_add_h2o_cublas_serial_test()
 gw_add_h2o_cublas_mpi_test()
+
+add_executable(gw_failure_checks "${CMAKE_CURRENT_SOURCE_DIR}/tests/gw_failure_checks.cpp")
+target_link_libraries(gw_failure_checks PRIVATE gwcore)
+add_test(NAME gw_failure_checks COMMAND gw_failure_checks)
+set_tests_properties(gw_failure_checks PROPERTIES LABELS "cpu;unit" ENVIRONMENT "OMP_NUM_THREADS=2")
+
+set(gw_cli_check "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_cli_paths.py")
+if(GW_ENABLE_OPENMP_FREQUENCY_PARALLEL)
+    set(gw_cli_flags --openmp)
+endif()
+add_test(NAME gw_cli_failure_paths
+    COMMAND ${Python3_EXECUTABLE} "${gw_cli_check}" ${gw_cli_flags} $<TARGET_FILE:gw> "${GW_REFERENCE_H2O_DIR}")
+set_tests_properties(gw_cli_failure_paths PROPERTIES LABELS "cpu;unit" TIMEOUT 60)
+
+if(GW_ENABLE_MPI AND GW_TEST_MPI_RANKS GREATER_EQUAL 2)
+    if(GW_ENABLE_SCALAPACK AND GW_TEST_MPI_RANKS GREATER_EQUAL 5)
+        set(gw_mpi_cli_flags --scalapack)
+    endif()
+    add_test(NAME gw_mpi_failure_paths COMMAND ${Python3_EXECUTABLE} "${gw_cli_check}"
+        --mpi-launcher "${GW_TEST_MPI_LAUNCHER}" ${gw_mpi_cli_flags}
+        $<TARGET_FILE:gw> "${GW_REFERENCE_H2O_DIR}" "--" "${GW_TEST_MPI_NUMPROC_FLAG}")
+    set_tests_properties(gw_mpi_failure_paths PROPERTIES LABELS "cpu;mpi" PROCESSORS ${GW_TEST_MPI_RANKS} TIMEOUT 60)
+endif()

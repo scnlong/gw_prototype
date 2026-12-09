@@ -1,12 +1,12 @@
 #include "cli.hpp"
 
-#include <cstdlib>
+#include <charconv>
+#include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
 
 namespace gw {
-namespace {
 
 void print_usage(const char* exe) {
     std::cerr << "Usage: " << exe << " [options]\n"
@@ -15,7 +15,7 @@ void print_usage(const char* exe) {
               << "  --freq-points N              Number of imaginary-frequency points [default: 200]\n"
               << "  --pade-params N              Number of Pade parameters [default: 16]\n"
               << "  --state N                    1-based orbital index to calculate [default: 5]\n"
-              << "  --all-states                 Calculate all diagonal states\n"
+              << "  --all-states                 Calculate all diagonal states and write per-orbital self-energy files\n"
               << "  --eta VALUE                  Infinitesimal broadening [default: 0.0]\n"
               << "  --linalg-backend NAME        reference, blas-lapack, scalapack, cosma, or cublas [default: blas-lapack]\n"
               << "  --frequency-parallel MODE    auto, serial, mpi, or openmp [default: auto]\n"
@@ -26,6 +26,18 @@ void print_usage(const char* exe) {
               << "  --print-memory-footprint     Print an algorithmic memory estimate before running GW\n"
               << "  --output-dir PATH            Directory containing E_c_before_Pade.out, E_c.out, and gw.out\n"
               << "  --help                       Show this message\n";
+}
+
+namespace {
+
+std::size_t parse_positive_count(const std::string& value, const std::string& option) {
+    std::size_t count = 0;
+    const auto* end = value.data() + value.size();
+    const auto [next, error] = std::from_chars(value.data(), end, count);
+    if (error != std::errc{} || next != end || count == 0) {
+        throw std::runtime_error(option + " requires a positive integer");
+    }
+    return count;
 }
 
 } // namespace
@@ -43,15 +55,20 @@ Cli parse_cli(int argc, char** argv) {
         if (arg == "--input-dir") {
             cli.input_dir = require_value(arg);
         } else if (arg == "--freq-points") {
-            cli.freq_points = static_cast<std::size_t>(std::stoull(require_value(arg)));
+            cli.freq_points = parse_positive_count(require_value(arg), arg);
         } else if (arg == "--pade-params") {
-            cli.pade_params = static_cast<std::size_t>(std::stoull(require_value(arg)));
+            cli.pade_params = parse_positive_count(require_value(arg), arg);
         } else if (arg == "--state") {
-            cli.selected_state_1based = static_cast<std::size_t>(std::stoull(require_value(arg)));
+            cli.selected_state_1based = parse_positive_count(require_value(arg), arg);
         } else if (arg == "--all-states") {
             cli.selected_state_1based.reset();
         } else if (arg == "--eta") {
-            cli.eta = std::stod(require_value(arg));
+            const auto value = require_value(arg);
+            std::size_t end = 0;
+            cli.eta = std::stod(value, &end);
+            if (end != value.size() || !std::isfinite(cli.eta) || cli.eta < 0.0) {
+                throw std::runtime_error("--eta requires a finite nonnegative number");
+            }
         } else if (arg == "--linalg-backend") {
             cli.linalg_backend = require_value(arg);
         } else if (arg == "--frequency-parallel") {
@@ -59,38 +76,21 @@ Cli parse_cli(int argc, char** argv) {
         } else if (arg == "--kernel-parallel") {
             cli.kernel_parallel = require_value(arg);
         } else if (arg == "--contraction-panel-size") {
-            cli.contraction_panel_size = static_cast<std::size_t>(std::stoull(require_value(arg)));
+            cli.contraction_panel_size = parse_positive_count(require_value(arg), arg);
         } else if (arg == "--scalapack-ranks-per-group") {
-            cli.scalapack_ranks_per_group = static_cast<std::size_t>(std::stoull(require_value(arg)));
+            cli.scalapack_ranks_per_group = parse_positive_count(require_value(arg), arg);
         } else if (arg == "--tasks-per-gpu") {
-            cli.tasks_per_gpu = static_cast<std::size_t>(std::stoull(require_value(arg)));
+            cli.tasks_per_gpu = parse_positive_count(require_value(arg), arg);
         } else if (arg == "--print-memory-footprint") {
             cli.print_memory_footprint = true;
         } else if (arg == "--output-dir") {
             cli.output_dir = require_value(arg);
         } else if (arg == "--help" || arg == "-h") {
-            print_usage(argv[0]);
-            std::exit(EXIT_SUCCESS);
+            cli.help = true;
+            return cli;
         } else {
             throw std::runtime_error("Unknown option: " + arg);
         }
-    }
-    std::filesystem::create_directories(cli.output_dir);
-
-    if (cli.freq_points == 0) {
-        throw std::runtime_error("--freq-points must be positive");
-    }
-    if (cli.pade_params == 0) {
-        throw std::runtime_error("--pade-params must be positive");
-    }
-    if (cli.contraction_panel_size == 0) {
-        throw std::runtime_error("--contraction-panel-size must be positive");
-    }
-    if (cli.scalapack_ranks_per_group == 0) {
-        throw std::runtime_error("--scalapack-ranks-per-group must be positive");
-    }
-    if (cli.tasks_per_gpu == 0) {
-        throw std::runtime_error("--tasks-per-gpu must be positive");
     }
     if (cli.frequency_parallel != "auto" && cli.frequency_parallel != "serial" &&
         cli.frequency_parallel != "mpi" && cli.frequency_parallel != "openmp") {
